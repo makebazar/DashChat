@@ -150,7 +150,7 @@ export default function AccountsPage() {
                   className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-sm text-white"
                 >
                   <option value="WHATSAPP">WhatsApp (QR-код)</option>
-                  <option value="TELEGRAM">Telegram (Номер + код)</option>
+                  <option value="TELEGRAM">Telegram (QR-код или номер + код)</option>
                 </select>
               </div>
               <div>
@@ -168,10 +168,9 @@ export default function AccountsPage() {
             <div className="grid gap-4 md:grid-cols-3">
               <div>
                 <label className="mb-1 block text-xs text-slate-400">
-                  Номер телефона {channel === 'TELEGRAM' ? '(обязательно для TG)' : '(опционально)'}
+                  Номер телефона {channel === 'TELEGRAM' ? '(пусто = вход по QR-коду)' : '(опционально)'}
                 </label>
                 <input
-                  required={channel === 'TELEGRAM'}
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
                   placeholder="+79991234567"
@@ -266,12 +265,14 @@ export default function AccountsPage() {
                 </div>
               )}
 
-              {/* Live WhatsApp QR code */}
+              {/* Live QR code for WhatsApp & Telegram */}
               {acc.status === 'QR_READY' && acc.lastQr && (
                 <div className="flex flex-col items-center rounded-xl bg-white p-4">
                   <QRCodeSVG value={acc.lastQr} size={200} />
-                  <p className="mt-2 text-xs font-medium text-slate-700">
-                    Отсканируйте в WhatsApp → Связанные устройства
+                  <p className="mt-2 text-center text-xs font-medium text-slate-700">
+                    {acc.channel === 'TELEGRAM'
+                      ? 'Отсканируйте в Telegram → Настройки → Устройства → Подключить устройство'
+                      : 'Отсканируйте в WhatsApp → Связанные устройства'}
                   </p>
                 </div>
               )}

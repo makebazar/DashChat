@@ -16,6 +16,16 @@ const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
 async function main() {
   const app = Fastify({ logger: true });
 
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
+    const raw = typeof body === 'string' ? body.trim() : '';
+    if (!raw) return done(null, {});
+    try {
+      done(null, JSON.parse(raw));
+    } catch (err) {
+      done(err as Error);
+    }
+  });
+
   await app.register(cors, {
     origin: CORS_ORIGIN === '*' ? true : CORS_ORIGIN.split(',').map((s) => s.trim()),
     credentials: true,

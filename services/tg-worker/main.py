@@ -174,11 +174,44 @@ class TelegramManager:
                 return
 
             if not phone:
+                # Login via QR code (Telegram -> Settings -> Devices -> Link Desktop Device)
+                qr_login = await client.qr_login()
+                for _attempt in range(3):
+                    await self.publish(
+                        "session.qr",
+                        account_id,
+                        workspace_id,
+                        {"qr": qr_login.url},
+                    )
+                    try:
+                        await qr_login.wait(timeout=45)
+                        me = await client.get_me()
+                        self._attach_incoming_handler(state)
+                        my_phone = f"+{me.phone}" if me and me.phone else ""
+                        state.phone = my_phone
+                        self._save_meta(account_id, workspace_id, my_phone, proxy_url)
+                        await self.publish(
+                            "session.status",
+                            account_id,
+                            workspace_id,
+                            {"status": "CONNECTED", "phone": my_phone},
+                        )
+                        return
+                    except SessionPasswordNeededError:
+                        await self.publish(
+                            "session.status",
+                            account_id,
+                            workspace_id,
+                            {"status": "PASSWORD_REQUIRED"},
+                        )
+                        return
+                    except asyncio.TimeoutError:
+                        await qr_login.recreate()
                 await self.publish(
                     "session.status",
                     account_id,
                     workspace_id,
-                    {"status": "ERROR", "error": "Укажите номер телефона для входа в Telegram"},
+                    {"status": "DISCONNECTED", "error": "Время действия QR-кода истекло. Нажмите «Подключить» снова."},
                 )
                 return
 
