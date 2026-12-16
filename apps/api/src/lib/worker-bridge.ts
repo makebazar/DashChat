@@ -117,6 +117,7 @@ async function handleWorkerEvent(evt: WorkerEvent) {
           if (item.username) data.tgUsername = item.username;
         } else if (channel === ChannelType.MAX) {
           data.hasMax = item.exists;
+          if (item.externalId) data.maxUserId = item.externalId;
         }
 
         // Cache check result in Redis for 14 days
@@ -163,11 +164,13 @@ async function handleWorkerEvent(evt: WorkerEvent) {
           name: senderName,
           ...(channel === ChannelType.WHATSAPP ? { hasWhatsApp: true, waJid: senderExternalId } : {}),
           ...(channel === ChannelType.TELEGRAM ? { hasTelegram: true, tgUserId: senderExternalId } : {}),
+          ...(channel === ChannelType.MAX ? { hasMax: true, maxUserId: senderExternalId } : {}),
         },
         update: {
           ...(senderName ? { name: senderName } : {}),
           ...(channel === ChannelType.WHATSAPP ? { hasWhatsApp: true, ...(senderExternalId ? { waJid: senderExternalId } : {}) } : {}),
           ...(channel === ChannelType.TELEGRAM ? { hasTelegram: true, ...(senderExternalId ? { tgUserId: senderExternalId } : {}) } : {}),
+          ...(channel === ChannelType.MAX ? { hasMax: true, ...(senderExternalId ? { maxUserId: senderExternalId } : {}) } : {}),
         },
       });
 

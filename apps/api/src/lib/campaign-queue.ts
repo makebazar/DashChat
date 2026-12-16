@@ -174,6 +174,7 @@ export function startCampaignWorker() {
           phone: recipient.contact.phone,
           waJid: recipient.contact.waJid,
           tgUserId: recipient.contact.tgUserId,
+          maxUserId: recipient.contact.maxUserId,
           body: text,
         },
       });

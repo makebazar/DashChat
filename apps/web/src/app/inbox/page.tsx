@@ -134,17 +134,17 @@ export default function InboxPage() {
           <div className="border-b border-slate-800/80 p-4">
             <h1 className="mb-3 text-base font-semibold text-white">Единое окно чатов</h1>
             <div className="flex gap-1.5 text-xs">
-              {(['ALL', 'WHATSAPP', 'TELEGRAM'] as const).map((ch) => (
+              {(['ALL', 'WHATSAPP', 'TELEGRAM', 'MAX'] as const).map((ch) => (
                 <button
                   key={ch}
                   onClick={() => setFilterChannel(ch)}
-                  className={`rounded-lg px-3 py-1.5 font-medium transition ${
+                  className={`rounded-lg px-2.5 py-1.5 font-medium transition ${
                     filterChannel === ch
                       ? 'bg-indigo-600 text-white'
                       : 'bg-slate-800/70 text-slate-400 hover:text-white'
                   }`}
                 >
-                  {ch === 'ALL' ? 'Все' : ch === 'WHATSAPP' ? 'WhatsApp' : 'Telegram'}
+                  {ch === 'ALL' ? 'Все' : ch === 'WHATSAPP' ? 'WhatsApp' : ch === 'TELEGRAM' ? 'Telegram' : 'MAX'}
                 </button>
               ))}
             </div>
@@ -170,10 +170,12 @@ export default function InboxPage() {
                       className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${
                         conv.channel === 'WHATSAPP'
                           ? 'bg-emerald-500/20 text-emerald-300'
-                          : 'bg-sky-500/20 text-sky-300'
+                          : conv.channel === 'TELEGRAM'
+                            ? 'bg-sky-500/20 text-sky-300'
+                            : 'bg-purple-500/20 text-purple-300'
                       }`}
                     >
-                      {conv.channel === 'WHATSAPP' ? 'WA' : 'TG'}
+                      {conv.channel === 'WHATSAPP' ? 'WA' : conv.channel === 'TELEGRAM' ? 'TG' : 'MAX'}
                     </span>
                     <span className="truncate text-sm font-medium text-white">
                       {conv.contact.name || conv.contact.phone}

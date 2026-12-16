@@ -111,6 +111,7 @@ export async function conversationRoutes(app: FastifyInstance) {
         phone: conversation.contact.phone,
         waJid: conversation.contact.waJid,
         tgUserId: conversation.contact.tgUserId,
+        maxUserId: conversation.contact.maxUserId,
         body,
       },
     });

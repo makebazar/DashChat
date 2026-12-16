@@ -1,0 +1,397 @@
+import asyncio
+import json
+import os
+from pathlib import Path
+from typing import Dict, Optional
+
+import redis.asyncio as aioredis
+from pymax import ExtraConfig, Message, QrAuthFlow, WebClient
+
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
+DATA_DIR = Path(os.getenv("DATA_DIR", "./data/sessions"))
+
+
+class RedisQrHandler:
+    def __init__(self, manager: "MaxManager", account_id: str, workspace_id: str):
+        self.manager = manager
+        self.account_id = account_id
+        self.workspace_id = workspace_id
+
+    async def show_qr(self, qr_url: str) -> None:
+        await self.manager.publish(
+            "session.qr",
+            self.account_id,
+            self.workspace_id,
+            {"qr": qr_url},
+        )
+
+
+class RedisPasswordProvider:
+    def __init__(self, manager: "MaxManager", account_id: str, workspace_id: str):
+        self.manager = manager
+        self.account_id = account_id
+        self.workspace_id = workspace_id
+
+    async def get_password(self, hint: Optional[str] = None) -> str:
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[str] = loop.create_future()
+        self.manager.password_futures[self.account_id] = fut
+        await self.manager.publish(
+            "session.status",
+            self.account_id,
+            self.workspace_id,
+            {"status": "PASSWORD_REQUIRED"},
+        )
+        try:
+            return await asyncio.wait_for(fut, timeout=180)
+        finally:
+            self.manager.password_futures.pop(self.account_id, None)
+
+
+class SessionState:
+    def __init__(
+        self,
+        account_id: str,
+        workspace_id: str,
+        client: WebClient,
+        task: Optional[asyncio.Task] = None,
+    ):
+        self.account_id = account_id
+        self.workspace_id = workspace_id
+        self.client = client
+        self.task = task
+        self.my_id: Optional[int] = None
+
+
+def extract_user_name(user) -> str:
+    names = getattr(user, "names", None) or []
+    if names:
+        first = names[0]
+        full = getattr(first, "name", None) or " ".join(
+            filter(None, [getattr(first, "first_name", ""), getattr(first, "last_name", "")])
+        )
+        if full:
+            return str(full).strip()
+    return ""
+
+
+def normalize_max_phone(raw) -> str:
+    if raw is None:
+        return ""
+    s = str(raw).strip()
+    if not s:
+        return ""
+    return s if s.startswith("+") else f"+{s}"
+
+
+class MaxManager:
+    def __init__(self, rdb: aioredis.Redis):
+        self.rdb = rdb
+        self.sessions: Dict[str, SessionState] = {}
+        self.password_futures: Dict[str, asyncio.Future[str]] = {}
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    async def publish(self, evt_type: str, account_id: str, workspace_id: str, payload: dict):
+        event = {
+            "type": evt_type,
+            "channel": "MAX",
+            "accountId": account_id,
+            "workspaceId": workspace_id,
+            "payload": payload,
+        }
+        await self.rdb.publish("worker:events", json.dumps(event))
+
+    def _meta_path(self, account_id: str) -> Path:
+        return DATA_DIR / f"{account_id}.meta.json"
+
+    def _save_meta(self, account_id: str, workspace_id: str, proxy_url: Optional[str]):
+        self._meta_path(account_id).write_text(
+            json.dumps(
+                {
+                    "accountId": account_id,
+                    "workspaceId": workspace_id,
+                    "proxyUrl": proxy_url,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    async def restore_saved_sessions(self):
+        for meta_file in DATA_DIR.glob("*.meta.json"):
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                db_file = DATA_DIR / f"{meta['accountId']}.db"
+                if not db_file.exists():
+                    continue
+                asyncio.create_task(
+                    self.connect_session(
+                        meta["accountId"],
+                        meta["workspaceId"],
+                        meta.get("proxyUrl"),
+                    )
+                )
+            except Exception as exc:
+                print(f"[max-worker] Restore error for {meta_file.name}: {exc}")
+
+    async def connect_session(
+        self,
+        account_id: str,
+        workspace_id: str,
+        proxy_url: Optional[str] = None,
+    ):
+        await self.disconnect_session(account_id)
+
+        flow = QrAuthFlow(
+            qr_provider=RedisQrHandler(self, account_id, workspace_id),
+            password_provider=RedisPasswordProvider(self, account_id, workspace_id),
+        )
+        extra = ExtraConfig(proxy=proxy_url) if proxy_url else None
+        client = WebClient(
+            session_name=f"{account_id}.db",
+            work_dir=str(DATA_DIR),
+            extra_config=extra,
+            auth_flow=flow,
+        )
+        state = SessionState(account_id, workspace_id, client)
+        self.sessions[account_id] = state
+        self._save_meta(account_id, workspace_id, proxy_url)
+
+        @client.on_start()
+        async def on_start(_c: WebClient = client):
+            my_phone = ""
+            me = getattr(client, "me", None)
+            contact = getattr(me, "contact", None) if me else None
+            if contact:
+                state.my_id = getattr(contact, "id", None)
+                my_phone = normalize_max_phone(getattr(contact, "phone", None))
+            await self.publish(
+                "session.status",
+                account_id,
+                workspace_id,
+                {"status": "CONNECTED", "phone": my_phone},
+            )
+
+        @client.on_message()
+        async def on_message(message: Message, _c: WebClient = client):
+            text = (message.text or "").strip()
+            if not text:
+                return
+            sender_id = message.sender
+            if sender_id is None or (state.my_id is not None and sender_id == state.my_id):
+                return
+            # Skip group chats (usually negative chat_id in MAX)
+            if message.chat_id is not None and message.chat_id < 0:
+                return
+
+            phone = f"max:{sender_id}"
+            sender_name = ""
+            try:
+                user = await client.get_user(sender_id)
+                if user:
+                    u_phone = normalize_max_phone(getattr(user, "phone", None))
+                    if u_phone:
+                        phone = u_phone
+                    sender_name = extract_user_name(user)
+            except Exception:
+                pass
+
+            await self.publish(
+                "message.incoming",
+                account_id,
+                workspace_id,
+                {
+                    "phone": phone,
+                    "senderName": sender_name or phone,
+                    "senderExternalId": str(sender_id),
+                    "externalId": str(message.id or ""),
+                    "body": text,
+                },
+            )
+
+        async def runner():
+            try:
+                await client.start()
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                print(f"[max-worker] Session {account_id} error: {exc}")
+                await self.publish(
+                    "session.status",
+                    account_id,
+                    workspace_id,
+                    {"status": "ERROR", "error": str(exc)},
+                )
+
+        state.task = asyncio.create_task(runner())
+
+    async def submit_password(self, account_id: str, password: str):
+        fut = self.password_futures.get(account_id)
+        if fut and not fut.done():
+            fut.set_result(password)
+
+    async def disconnect_session(self, account_id: str):
+        state = self.sessions.pop(account_id, None)
+        if state:
+            try:
+                await state.client.stop()
+            except Exception:
+                pass
+            try:
+                await state.client.close()
+            except Exception:
+                pass
+            if state.task and not state.task.done():
+                state.task.cancel()
+
+    async def check_contacts(self, cmd: dict):
+        account_id = cmd["accountId"]
+        workspace_id = cmd["workspaceId"]
+        phones = cmd.get("payload", {}).get("phones", [])
+        state = self.sessions.get(account_id)
+        if not state or not state.client.is_connected:
+            return
+
+        results = []
+        for p in phones:
+            try:
+                user = await state.client.search_by_phone(p)
+                if user and getattr(user, "id", None):
+                    results.append(
+                        {
+                            "phone": p,
+                            "exists": True,
+                            "externalId": str(user.id),
+                        }
+                    )
+                else:
+                    results.append({"phone": p, "exists": False})
+            except Exception as exc:
+                err_str = str(exc).lower()
+                if "not found" in err_str or "not_found" in err_str or "user" in err_str:
+                    results.append({"phone": p, "exists": False})
+                else:
+                    print(f"[max-worker] search_by_phone error for {p}: {exc}")
+                    results.append({"phone": p, "exists": False})
+
+            if len(results) >= 10:
+                await self.publish("contacts.check_result", account_id, workspace_id, {"results": results})
+                results = []
+            await asyncio.sleep(1.2)
+
+        if results:
+            await self.publish("contacts.check_result", account_id, workspace_id, {"results": results})
+
+    async def send_message(self, cmd: dict):
+        account_id = cmd["accountId"]
+        workspace_id = cmd["workspaceId"]
+        payload = cmd.get("payload", {})
+        message_id = payload.get("messageId")
+        recipient_id = payload.get("recipientId")
+        phone = payload.get("phone", "")
+        max_user_id = payload.get("maxUserId")
+        body = payload.get("body", "")
+
+        state = self.sessions.get(account_id)
+        if not state or not state.client.is_connected:
+            await self.publish(
+                "message.ack",
+                account_id,
+                workspace_id,
+                {
+                    "messageId": message_id,
+                    "recipientId": recipient_id,
+                    "ok": False,
+                    "error": "MAX session is not connected",
+                },
+            )
+            return
+
+        try:
+            target_user_id: Optional[int] = int(max_user_id) if max_user_id else None
+            if target_user_id is None and phone:
+                user = await state.client.search_by_phone(phone)
+                if not user or not getattr(user, "id", None):
+                    raise ValueError("Пользователь с таким номером не найден в MAX")
+                target_user_id = int(user.id)
+
+            if target_user_id is None:
+                raise ValueError("Не удалось определить пользователя MAX")
+
+            my_id = state.my_id
+            if my_id is None:
+                me = getattr(state.client, "me", None)
+                contact = getattr(me, "contact", None) if me else None
+                my_id = getattr(contact, "id", None) if contact else None
+                state.my_id = my_id
+
+            if my_id is None:
+                raise ValueError("Не удалось получить ID текущего аккаунта MAX")
+
+            chat_id = state.client.get_chat_id(my_id, target_user_id)
+            sent = await state.client.send_message(chat_id=chat_id, text=body)
+            await self.publish(
+                "message.ack",
+                account_id,
+                workspace_id,
+                {
+                    "messageId": message_id,
+                    "recipientId": recipient_id,
+                    "ok": True,
+                    "externalId": str(getattr(sent, "id", "") or ""),
+                },
+            )
+        except Exception as exc:
+            await self.publish(
+                "message.ack",
+                account_id,
+                workspace_id,
+                {
+                    "messageId": message_id,
+                    "recipientId": recipient_id,
+                    "ok": False,
+                    "error": str(exc),
+                },
+            )
+
+
+async def main():
+    rdb = aioredis.from_url(REDIS_URL, decode_responses=True)
+    manager = MaxManager(rdb)
+    await manager.restore_saved_sessions()
+
+    pubsub = rdb.pubsub()
+    await pubsub.subscribe("worker:cmd:MAX")
+    print("[max-worker] Listening on Redis channel worker:cmd:MAX")
+
+    async for message in pubsub.listen():
+        if message["type"] != "message":
+            continue
+        try:
+            cmd = json.loads(message["data"])
+            cmd_type = cmd.get("type")
+            account_id = cmd.get("accountId")
+            workspace_id = cmd.get("workspaceId")
+            payload = cmd.get("payload") or {}
+
+            if cmd_type == "session.connect":
+                asyncio.create_task(
+                    manager.connect_session(
+                        account_id,
+                        workspace_id,
+                        payload.get("proxyUrl"),
+                    )
+                )
+            elif cmd_type == "session.submit_password":
+                asyncio.create_task(manager.submit_password(account_id, payload.get("password", "")))
+            elif cmd_type == "session.disconnect":
+                asyncio.create_task(manager.disconnect_session(account_id))
+            elif cmd_type == "contacts.check":
+                asyncio.create_task(manager.check_contacts(cmd))
+            elif cmd_type == "message.send":
+                asyncio.create_task(manager.send_message(cmd))
+        except Exception as exc:
+            print(f"[max-worker] Command handling error: {exc}")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

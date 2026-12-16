@@ -22,7 +22,9 @@ const importContactsSchema = z.object({
 
 const checkContactsSchema = z.object({
   contactIds: z.array(z.string()).optional(),
-  channels: z.array(z.nativeEnum(ChannelType)).default([ChannelType.WHATSAPP, ChannelType.TELEGRAM]),
+  channels: z
+    .array(z.nativeEnum(ChannelType))
+    .default([ChannelType.WHATSAPP, ChannelType.TELEGRAM, ChannelType.MAX]),
 });
 
 export async function contactRoutes(app: FastifyInstance) {
@@ -39,6 +41,7 @@ export async function contactRoutes(app: FastifyInstance) {
     }
     if (query.channel === 'WHATSAPP') where.hasWhatsApp = true;
     if (query.channel === 'TELEGRAM') where.hasTelegram = true;
+    if (query.channel === 'MAX') where.hasMax = true;
     if (query.tag) where.tags = { has: query.tag };
 
     return prisma.contact.findMany({
@@ -131,6 +134,9 @@ export async function contactRoutes(app: FastifyInstance) {
             updateData.hasTelegram = cached.exists;
             if (cached.externalId) updateData.tgUserId = cached.externalId;
             if (cached.username) updateData.tgUsername = cached.username;
+          } else if (channel === ChannelType.MAX) {
+            updateData.hasMax = cached.exists;
+            if (cached.externalId) updateData.maxUserId = cached.externalId;
           }
           const updated = await prisma.contact.update({
             where: { id: c.id },

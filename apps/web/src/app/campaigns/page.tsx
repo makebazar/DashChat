@@ -25,7 +25,7 @@ export default function CampaignsPage() {
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState('');
   const [template, setTemplate] = useState('{Добрый день|Здравствуйте}, {name}! ');
-  const [cascade, setCascade] = useState<'TG_WA' | 'WA_TG' | 'TG' | 'WA'>('TG_WA');
+  const [cascade, setCascade] = useState<'MAX_TG_WA' | 'TG_MAX_WA' | 'TG_WA' | 'WA_TG' | 'MAX' | 'TG' | 'WA'>('MAX_TG_WA');
   const [delayMin, setDelayMin] = useState(15);
   const [delayMax, setDelayMax] = useState(45);
   const [tag, setTag] = useState('');
@@ -55,9 +55,12 @@ export default function CampaignsPage() {
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    const priorityMap: Record<typeof cascade, ('TELEGRAM' | 'WHATSAPP')[]> = {
+    const priorityMap: Record<typeof cascade, ('TELEGRAM' | 'WHATSAPP' | 'MAX')[]> = {
+      MAX_TG_WA: ['MAX', 'TELEGRAM', 'WHATSAPP'],
+      TG_MAX_WA: ['TELEGRAM', 'MAX', 'WHATSAPP'],
       TG_WA: ['TELEGRAM', 'WHATSAPP'],
       WA_TG: ['WHATSAPP', 'TELEGRAM'],
+      MAX: ['MAX'],
       TG: ['TELEGRAM'],
       WA: ['WHATSAPP'],
     };
@@ -99,7 +102,7 @@ export default function CampaignsPage() {
           <div>
             <h1 className="text-xl font-semibold text-white">Каскадные рассылки</h1>
             <p className="text-xs text-slate-400">
-              Автоматическая отправка по приоритету каналов, со спинтаксом и защитными паузами
+              Автоматическая отправка по приоритету каналов (MAX / Telegram / WhatsApp), со спинтаксом и защитными паузами
             </p>
           </div>
           <button
@@ -134,8 +137,11 @@ export default function CampaignsPage() {
                   onChange={(e) => setCascade(e.target.value as typeof cascade)}
                   className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-sm text-white outline-none"
                 >
-                  <option value="TG_WA">Telegram → если нет, WhatsApp</option>
-                  <option value="WA_TG">WhatsApp → если нет, Telegram</option>
+                  <option value="MAX_TG_WA">MAX → Telegram → WhatsApp</option>
+                  <option value="TG_MAX_WA">Telegram → MAX → WhatsApp</option>
+                  <option value="TG_WA">Telegram → WhatsApp</option>
+                  <option value="WA_TG">WhatsApp → Telegram</option>
+                  <option value="MAX">Только MAX</option>
                   <option value="TG">Только Telegram</option>
                   <option value="WA">Только WhatsApp</option>
                 </select>

@@ -98,8 +98,23 @@ services:
     volumes:
       - tg_sessions:/data/sessions
 
+  max-worker:
+    build:
+      context: ./services/max-worker
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_URL: redis://redis:6379
+      DATA_DIR: /data/sessions
+    volumes:
+      - max_sessions:/data/sessions
+
 volumes:
   postgres_data:
   redis_data:
   wa_sessions:
   tg_sessions:
+  max_sessions:

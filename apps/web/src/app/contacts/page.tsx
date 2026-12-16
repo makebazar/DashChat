@@ -12,6 +12,7 @@ interface Contact {
   tags: string[];
   hasWhatsApp: boolean | null;
   hasTelegram: boolean | null;
+  hasMax: boolean | null;
   tgUsername: string | null;
   checkedAt: string | null;
 }
@@ -84,11 +85,11 @@ export default function ContactsPage() {
         errors: string[];
       }>('/api/contacts/check', {
         method: 'POST',
-        body: JSON.stringify({ channels: ['WHATSAPP', 'TELEGRAM'] }),
+        body: JSON.stringify({ channels: ['WHATSAPP', 'TELEGRAM', 'MAX'] }),
       });
       const errText = res.errors.length ? ` | Внимание: ${res.errors.join(', ')}` : '';
       setNotice(
-        `Проверка запущена (${res.total} конт.). В очереди WA: ${res.queued.WHATSAPP || 0}, TG: ${res.queued.TELEGRAM || 0}${errText}`
+        `Проверка запущена (${res.total} конт.). В очереди WA: ${res.queued.WHATSAPP || 0}, TG: ${res.queued.TELEGRAM || 0}, MAX: ${res.queued.MAX || 0}${errText}`
       );
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'Ошибка проверки');
@@ -129,7 +130,7 @@ export default function ContactsPage() {
           <div>
             <h1 className="text-xl font-semibold text-white">База контактов и Чекер номеров</h1>
             <p className="text-xs text-slate-400">
-              Загрузите базу номеров и проверьте, в каких мессенджерах (WhatsApp / Telegram) доступен каждый клиент
+              Загрузите базу номеров и проверьте, в каких мессенджерах (WhatsApp / Telegram / MAX) доступен каждый клиент
             </p>
           </div>
           <div className="flex items-center gap-2.5">
@@ -139,7 +140,7 @@ export default function ContactsPage() {
               className="flex items-center gap-2 rounded-xl border border-indigo-500/40 bg-indigo-600/20 px-4 py-2 text-sm font-medium text-indigo-200 hover:bg-indigo-600/30 disabled:opacity-50"
             >
               <RefreshCw className={`h-4 w-4 ${checking ? 'animate-spin' : ''}`} />
-              Проверить WA + TG
+              Проверить WA + TG + MAX
             </button>
             <button
               onClick={() => setShowImport((v) => !v)}
@@ -199,13 +200,14 @@ export default function ContactsPage() {
                 <th className="px-4 py-3">Теги</th>
                 <th className="px-4 py-3">WhatsApp</th>
                 <th className="px-4 py-3">Telegram</th>
+                <th className="px-4 py-3">MAX</th>
                 <th className="px-4 py-3 text-right">Действия</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60">
               {contacts.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="px-4 py-10 text-center text-slate-500">
+                  <td colSpan={7} className="px-4 py-10 text-center text-slate-500">
                     База пуста. Нажмите «Импорт базы», чтобы добавить контакты.
                   </td>
                 </tr>
@@ -230,6 +232,7 @@ export default function ContactsPage() {
                       {c.tgUsername && <span className="text-xs text-sky-400">@{c.tgUsername}</span>}
                     </div>
                   </td>
+                  <td className="px-4 py-3">{renderBadge(c.hasMax)}</td>
                   <td className="px-4 py-3 text-right">
                     <button
                       onClick={() => handleDelete(c.id)}

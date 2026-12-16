@@ -29,7 +29,7 @@ interface ChannelAccount {
 export default function AccountsPage() {
   const [accounts, setAccounts] = useState<ChannelAccount[]>([]);
   const [showCreate, setShowCreate] = useState(false);
-  const [channel, setChannel] = useState<'WHATSAPP' | 'TELEGRAM'>('WHATSAPP');
+  const [channel, setChannel] = useState<'WHATSAPP' | 'TELEGRAM' | 'MAX'>('WHATSAPP');
   const [label, setLabel] = useState('');
   const [phone, setPhone] = useState('');
   const [proxyUrl, setProxyUrl] = useState('');
@@ -122,7 +122,7 @@ export default function AccountsPage() {
       <div className="flex h-full flex-col overflow-auto p-6">
         <div className="mb-5 flex items-center justify-between">
           <div>
-            <h1 className="text-xl font-semibold text-white">Рабочие аккаунты (WhatsApp и Telegram)</h1>
+            <h1 className="text-xl font-semibold text-white">Рабочие аккаунты (WhatsApp, Telegram, MAX)</h1>
             <p className="text-xs text-slate-400">
               Подключите рабочие номера с индивидуальными прокси и дневными лимитами
             </p>
@@ -146,11 +146,12 @@ export default function AccountsPage() {
                 <label className="mb-1 block text-xs text-slate-400">Мессенджер</label>
                 <select
                   value={channel}
-                  onChange={(e) => setChannel(e.target.value as 'WHATSAPP' | 'TELEGRAM')}
+                  onChange={(e) => setChannel(e.target.value as 'WHATSAPP' | 'TELEGRAM' | 'MAX')}
                   className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-sm text-white"
                 >
                   <option value="WHATSAPP">WhatsApp (QR-код)</option>
                   <option value="TELEGRAM">Telegram (QR-код или номер + код)</option>
+                  <option value="MAX">MAX (QR-код)</option>
                 </select>
               </div>
               <div>
@@ -228,7 +229,9 @@ export default function AccountsPage() {
                       className={`rounded px-2 py-0.5 text-[11px] font-bold ${
                         acc.channel === 'WHATSAPP'
                           ? 'bg-emerald-500/20 text-emerald-300'
-                          : 'bg-sky-500/20 text-sky-300'
+                          : acc.channel === 'TELEGRAM'
+                            ? 'bg-sky-500/20 text-sky-300'
+                            : 'bg-purple-500/20 text-purple-300'
                       }`}
                     >
                       {acc.channel}
@@ -265,14 +268,16 @@ export default function AccountsPage() {
                 </div>
               )}
 
-              {/* Live QR code for WhatsApp & Telegram */}
+              {/* Live QR code for WhatsApp, Telegram & MAX */}
               {acc.status === 'QR_READY' && acc.lastQr && (
                 <div className="flex flex-col items-center rounded-xl bg-white p-4">
                   <QRCodeSVG value={acc.lastQr} size={200} />
                   <p className="mt-2 text-center text-xs font-medium text-slate-700">
                     {acc.channel === 'TELEGRAM'
                       ? 'Отсканируйте в Telegram → Настройки → Устройства → Подключить устройство'
-                      : 'Отсканируйте в WhatsApp → Связанные устройства'}
+                      : acc.channel === 'MAX'
+                        ? 'Отсканируйте в MAX → Настройки → Устройства → Подключить устройство'
+                        : 'Отсканируйте в WhatsApp → Связанные устройства'}
                   </p>
                 </div>
               )}

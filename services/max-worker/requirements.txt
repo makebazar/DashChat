@@ -1,0 +1,2 @@
+maxapi-python>=2.5.0
+redis==5.2.1

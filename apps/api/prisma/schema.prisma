@@ -137,6 +137,7 @@ model Contact {
   waJid       String?
   tgUserId    String?
   tgUsername  String?
+  maxUserId   String?
   checkedAt   DateTime?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
