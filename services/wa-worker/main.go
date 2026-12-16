@@ -1,0 +1,468 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
+	_ "modernc.org/sqlite"
+)
+
+type WorkerCommand struct {
+	Type        string                 `json:"type"`
+	AccountID   string                 `json:"accountId"`
+	WorkspaceID string                 `json:"workspaceId"`
+	Payload     map[string]interface{} `json:"payload"`
+}
+
+type WorkerEvent struct {
+	Type        string                 `json:"type"`
+	Channel     string                 `json:"channel"`
+	AccountID   string                 `json:"accountId"`
+	WorkspaceID string                 `json:"workspaceId"`
+	Payload     map[string]interface{} `json:"payload"`
+}
+
+type SessionEntry struct {
+	AccountID   string
+	WorkspaceID string
+	Client      *whatsmeow.Client
+	Cancel      context.CancelFunc
+}
+
+type SessionMeta struct {
+	AccountID   string `json:"accountId"`
+	WorkspaceID string `json:"workspaceId"`
+	ProxyURL    string `json:"proxyUrl,omitempty"`
+}
+
+type Manager struct {
+	rdb      *redis.Client
+	dataDir  string
+	mu       sync.RWMutex
+	sessions map[string]*SessionEntry
+}
+
+func NewManager(rdb *redis.Client, dataDir string) *Manager {
+	_ = os.MkdirAll(dataDir, 0o755)
+	return &Manager{
+		rdb:      rdb,
+		dataDir:  dataDir,
+		sessions: make(map[string]*SessionEntry),
+	}
+}
+
+func (m *Manager) publish(ctx context.Context, evt WorkerEvent) {
+	evt.Channel = "WHATSAPP"
+	raw, err := json.Marshal(evt)
+	if err != nil {
+		log.Printf("[wa-worker] marshal event error: %v", err)
+		return
+	}
+	if err := m.rdb.Publish(ctx, "worker:events", raw).Err(); err != nil {
+		log.Printf("[wa-worker] redis publish error: %v", err)
+	}
+}
+
+func (m *Manager) saveMeta(meta SessionMeta) {
+	raw, _ := json.Marshal(meta)
+	_ = os.WriteFile(filepath.Join(m.dataDir, meta.AccountID+".meta.json"), raw, 0o600)
+}
+
+func (m *Manager) restoreSavedSessions(ctx context.Context) {
+	entries, err := os.ReadDir(m.dataDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".meta.json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(m.dataDir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		var meta SessionMeta
+		if err := json.Unmarshal(raw, &meta); err != nil || meta.AccountID == "" {
+			continue
+		}
+		log.Printf("[wa-worker] Restoring saved session %s", meta.AccountID)
+		go m.connectSession(ctx, meta.AccountID, meta.WorkspaceID, meta.ProxyURL)
+	}
+}
+
+func (m *Manager) connectSession(rootCtx context.Context, accountID, workspaceID, proxyURL string) {
+	m.disconnectSession(accountID)
+
+	sessionCtx, cancel := context.WithCancel(rootCtx)
+	dbPath := filepath.Join(m.dataDir, accountID+".db")
+	dsn := fmt.Sprintf("file:%s?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)", dbPath)
+
+	container, err := sqlstore.New(sessionCtx, "sqlite", dsn, waLog.Noop)
+	if err != nil {
+		cancel()
+		m.publish(rootCtx, WorkerEvent{
+			Type:        "session.status",
+			AccountID:   accountID,
+			WorkspaceID: workspaceID,
+			Payload:     map[string]interface{}{"status": "ERROR", "error": err.Error()},
+		})
+		return
+	}
+
+	deviceStore, err := container.GetFirstDevice(sessionCtx)
+	if err != nil {
+		cancel()
+		m.publish(rootCtx, WorkerEvent{
+			Type:        "session.status",
+			AccountID:   accountID,
+			WorkspaceID: workspaceID,
+			Payload:     map[string]interface{}{"status": "ERROR", "error": err.Error()},
+		})
+		return
+	}
+
+	client := whatsmeow.NewClient(deviceStore, waLog.Noop)
+	if proxyURL != "" {
+		if err := client.SetProxyAddress(proxyURL); err != nil {
+			log.Printf("[wa-worker] Failed to set proxy for %s: %v", accountID, err)
+		}
+	}
+
+	m.saveMeta(SessionMeta{
+		AccountID:   accountID,
+		WorkspaceID: workspaceID,
+		ProxyURL:    proxyURL,
+	})
+
+	client.AddEventHandler(func(rawEvt interface{}) {
+		switch v := rawEvt.(type) {
+		case *events.Connected:
+			phone := ""
+			if client.Store.ID != nil {
+				phone = "+" + client.Store.ID.User
+			}
+			m.publish(rootCtx, WorkerEvent{
+				Type:        "session.status",
+				AccountID:   accountID,
+				WorkspaceID: workspaceID,
+				Payload:     map[string]interface{}{"status": "CONNECTED", "phone": phone},
+			})
+
+		case *events.LoggedOut:
+			m.publish(rootCtx, WorkerEvent{
+				Type:        "session.status",
+				AccountID:   accountID,
+				WorkspaceID: workspaceID,
+				Payload:     map[string]interface{}{"status": "DISCONNECTED", "error": "Logged out from WhatsApp"},
+			})
+
+		case *events.Message:
+			if v.Info.IsFromMe || v.Info.IsGroup {
+				return
+			}
+			body := extractText(v.Message)
+			if body == "" {
+				return
+			}
+			senderPhone := "+" + v.Info.Sender.User
+			m.publish(rootCtx, WorkerEvent{
+				Type:        "message.incoming",
+				AccountID:   accountID,
+				WorkspaceID: workspaceID,
+				Payload: map[string]interface{}{
+					"phone":            senderPhone,
+					"senderName":       v.Info.PushName,
+					"senderExternalId": v.Info.Sender.ToNonAD().String(),
+					"externalId":       v.Info.ID,
+					"body":             body,
+				},
+			})
+		}
+	})
+
+	m.mu.Lock()
+	m.sessions[accountID] = &SessionEntry{
+		AccountID:   accountID,
+		WorkspaceID: workspaceID,
+		Client:      client,
+		Cancel:      cancel,
+	}
+	m.mu.Unlock()
+
+	if client.Store.ID == nil {
+		qrChan, err := client.GetQRChannel(sessionCtx)
+		if err != nil {
+			m.publish(rootCtx, WorkerEvent{
+				Type:        "session.status",
+				AccountID:   accountID,
+				WorkspaceID: workspaceID,
+				Payload:     map[string]interface{}{"status": "ERROR", "error": err.Error()},
+			})
+			return
+		}
+		if err := client.Connect(); err != nil {
+			m.publish(rootCtx, WorkerEvent{
+				Type:        "session.status",
+				AccountID:   accountID,
+				WorkspaceID: workspaceID,
+				Payload:     map[string]interface{}{"status": "ERROR", "error": err.Error()},
+			})
+			return
+		}
+		go func() {
+			for item := range qrChan {
+				if item.Event == "code" {
+					m.publish(rootCtx, WorkerEvent{
+						Type:        "session.qr",
+						AccountID:   accountID,
+						WorkspaceID: workspaceID,
+						Payload:     map[string]interface{}{"qr": item.Code},
+					})
+				} else if item.Event == "timeout" {
+					m.publish(rootCtx, WorkerEvent{
+						Type:        "session.status",
+						AccountID:   accountID,
+						WorkspaceID: workspaceID,
+						Payload:     map[string]interface{}{"status": "DISCONNECTED", "error": "QR code expired"},
+					})
+				}
+			}
+		}()
+	} else {
+		if err := client.Connect(); err != nil {
+			m.publish(rootCtx, WorkerEvent{
+				Type:        "session.status",
+				AccountID:   accountID,
+				WorkspaceID: workspaceID,
+				Payload:     map[string]interface{}{"status": "ERROR", "error": err.Error()},
+			})
+		}
+	}
+}
+
+func (m *Manager) disconnectSession(accountID string) {
+	m.mu.Lock()
+	entry, ok := m.sessions[accountID]
+	if ok {
+		delete(m.sessions, accountID)
+	}
+	m.mu.Unlock()
+
+	if ok {
+		entry.Cancel()
+		entry.Client.Disconnect()
+	}
+}
+
+func (m *Manager) checkContacts(ctx context.Context, cmd WorkerCommand) {
+	m.mu.RLock()
+	entry, ok := m.sessions[cmd.AccountID]
+	m.mu.RUnlock()
+	if !ok || !entry.Client.IsConnected() {
+		return
+	}
+
+	rawPhones, ok := cmd.Payload["phones"].([]interface{})
+	if !ok || len(rawPhones) == 0 {
+		return
+	}
+
+	phones := make([]string, 0, len(rawPhones))
+	for _, p := range rawPhones {
+		if s, ok := p.(string); ok && s != "" {
+			phones = append(phones, s)
+		}
+	}
+
+	// Check in chunks of 50 to avoid rate limits
+	const chunkSize = 50
+	for i := 0; i < len(phones); i += chunkSize {
+		end := i + chunkSize
+		if end > len(phones) {
+			end = len(phones)
+		}
+		chunk := phones[i:end]
+		resp, err := entry.Client.IsOnWhatsApp(ctx, chunk)
+		if err != nil {
+			log.Printf("[wa-worker] IsOnWhatsApp error: %v", err)
+			continue
+		}
+		results := make([]map[string]interface{}, 0, len(resp))
+		for _, r := range resp {
+			results = append(results, map[string]interface{}{
+				"phone":      r.Query,
+				"exists":     r.IsIn,
+				"externalId": r.JID.String(),
+			})
+		}
+		m.publish(ctx, WorkerEvent{
+			Type:        "contacts.check_result",
+			AccountID:   cmd.AccountID,
+			WorkspaceID: cmd.WorkspaceID,
+			Payload:     map[string]interface{}{"results": results},
+		})
+		time.Sleep(1 * time.Second)
+	}
+}
+
+func (m *Manager) sendMessage(ctx context.Context, cmd WorkerCommand) {
+	messageID, _ := cmd.Payload["messageId"].(string)
+	recipientID, _ := cmd.Payload["recipientId"].(string)
+	phone, _ := cmd.Payload["phone"].(string)
+	waJidStr, _ := cmd.Payload["waJid"].(string)
+	body, _ := cmd.Payload["body"].(string)
+
+	m.mu.RLock()
+	entry, ok := m.sessions[cmd.AccountID]
+	m.mu.RUnlock()
+	if !ok || !entry.Client.IsConnected() {
+		m.publish(ctx, WorkerEvent{
+			Type:        "message.ack",
+			AccountID:   cmd.AccountID,
+			WorkspaceID: cmd.WorkspaceID,
+			Payload: map[string]interface{}{
+				"messageId":   messageID,
+				"recipientId": recipientID,
+				"ok":          false,
+				"error":       "WhatsApp session is not connected",
+			},
+		})
+		return
+	}
+
+	var targetJID types.JID
+	var err error
+	if waJidStr != "" {
+		targetJID, err = types.ParseJID(waJidStr)
+	}
+	if err != nil || targetJID.User == "" {
+		digits := strings.TrimPrefix(phone, "+")
+		targetJID = types.NewJID(digits, types.DefaultUserServer)
+	}
+
+	resp, err := entry.Client.SendMessage(ctx, targetJID, &waE2E.Message{
+		Conversation: proto.String(body),
+	})
+	if err != nil {
+		m.publish(ctx, WorkerEvent{
+			Type:        "message.ack",
+			AccountID:   cmd.AccountID,
+			WorkspaceID: cmd.WorkspaceID,
+			Payload: map[string]interface{}{
+				"messageId":   messageID,
+				"recipientId": recipientID,
+				"ok":          false,
+				"error":       err.Error(),
+			},
+		})
+		return
+	}
+
+	m.publish(ctx, WorkerEvent{
+		Type:        "message.ack",
+		AccountID:   cmd.AccountID,
+		WorkspaceID: cmd.WorkspaceID,
+		Payload: map[string]interface{}{
+			"messageId":   messageID,
+			"recipientId": recipientID,
+			"ok":          true,
+			"externalId":  resp.ID,
+		},
+	})
+}
+
+func extractText(msg *waE2E.Message) string {
+	if msg == nil {
+		return ""
+	}
+	if c := msg.GetConversation(); c != "" {
+		return c
+	}
+	if ext := msg.GetExtendedTextMessage(); ext != nil {
+		return ext.GetText()
+	}
+	if img := msg.GetImageMessage(); img != nil && img.GetCaption() != "" {
+		return "[Фото] " + img.GetCaption()
+	}
+	if doc := msg.GetDocumentMessage(); doc != nil {
+		return "[Документ] " + doc.GetFileName()
+	}
+	return ""
+}
+
+func main() {
+	redisURL := os.Getenv("REDIS_URL")
+	if redisURL == "" {
+		redisURL = "redis://localhost:6379"
+	}
+	dataDir := os.Getenv("DATA_DIR")
+	if dataDir == "" {
+		dataDir = "./data/sessions"
+	}
+
+	opt, err := redis.ParseURL(redisURL)
+	if err != nil {
+		log.Fatalf("[wa-worker] Invalid REDIS_URL: %v", err)
+	}
+	rdb := redis.NewClient(opt)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	manager := NewManager(rdb, dataDir)
+	manager.restoreSavedSessions(ctx)
+
+	pubsub := rdb.Subscribe(ctx, "worker:cmd:WHATSAPP")
+	defer pubsub.Close()
+
+	log.Println("[wa-worker] Listening on Redis channel worker:cmd:WHATSAPP")
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	msgCh := pubsub.Channel()
+	for {
+		select {
+		case <-sigCh:
+			log.Println("[wa-worker] Shutting down...")
+			return
+		case msg, ok := <-msgCh:
+			if !ok {
+				return
+			}
+			var cmd WorkerCommand
+			if err := json.Unmarshal([]byte(msg.Payload), &cmd); err != nil {
+				log.Printf("[wa-worker] Bad command JSON: %v", err)
+				continue
+			}
+			switch cmd.Type {
+			case "session.connect":
+				proxyURL, _ := cmd.Payload["proxyUrl"].(string)
+				go manager.connectSession(ctx, cmd.AccountID, cmd.WorkspaceID, proxyURL)
+			case "session.disconnect":
+				manager.disconnectSession(cmd.AccountID)
+			case "contacts.check":
+				go manager.checkContacts(ctx, cmd)
+			case "message.send":
+				go manager.sendMessage(ctx, cmd)
+			}
+		}
+	}
+}

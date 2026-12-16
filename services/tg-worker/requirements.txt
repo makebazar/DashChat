@@ -1,0 +1,4 @@
+telethon==1.39.0
+redis==5.2.1
+PySocks==1.7.1
+cryptg==0.5.0

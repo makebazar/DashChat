@@ -1,0 +1,446 @@
+import asyncio
+import json
+import os
+import random
+from pathlib import Path
+from typing import Dict, Optional
+from urllib.parse import urlparse
+
+import redis.asyncio as aioredis
+import socks
+from telethon import TelegramClient, events
+from telethon.errors import FloodWaitError, SessionPasswordNeededError
+from telethon.tl.functions.contacts import DeleteContactsRequest, ImportContactsRequest
+from telethon.tl.types import InputPhoneContact
+
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
+DATA_DIR = Path(os.getenv("DATA_DIR", "./data/sessions"))
+TG_API_ID = int(os.getenv("TG_API_ID", "0") or "0")
+TG_API_HASH = os.getenv("TG_API_HASH", "")
+
+
+def parse_proxy(proxy_url: Optional[str]):
+    if not proxy_url:
+        return None
+    u = urlparse(proxy_url)
+    scheme = (u.scheme or "").lower()
+    if scheme.startswith("socks5"):
+        ptype = socks.SOCKS5
+    elif scheme.startswith("socks4"):
+        ptype = socks.SOCKS4
+    elif scheme.startswith("http"):
+        ptype = socks.HTTP
+    else:
+        return None
+    return (ptype, u.hostname, u.port or 1080, True, u.username, u.password)
+
+
+class SessionState:
+    def __init__(self, account_id: str, workspace_id: str, client: TelegramClient, phone: str = ""):
+        self.account_id = account_id
+        self.workspace_id = workspace_id
+        self.client = client
+        self.phone = phone
+        self.phone_code_hash: Optional[str] = None
+
+
+class TelegramManager:
+    def __init__(self, rdb: aioredis.Redis):
+        self.rdb = rdb
+        self.sessions: Dict[str, SessionState] = {}
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    async def publish(self, evt_type: str, account_id: str, workspace_id: str, payload: dict):
+        event = {
+            "type": evt_type,
+            "channel": "TELEGRAM",
+            "accountId": account_id,
+            "workspaceId": workspace_id,
+            "payload": payload,
+        }
+        await self.rdb.publish("worker:events", json.dumps(event))
+
+    def _meta_path(self, account_id: str) -> Path:
+        return DATA_DIR / f"{account_id}.meta.json"
+
+    def _save_meta(self, account_id: str, workspace_id: str, phone: str, proxy_url: Optional[str]):
+        self._meta_path(account_id).write_text(
+            json.dumps(
+                {
+                    "accountId": account_id,
+                    "workspaceId": workspace_id,
+                    "phone": phone,
+                    "proxyUrl": proxy_url,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _attach_incoming_handler(self, state: SessionState):
+        @state.client.on(events.NewMessage(incoming=True))
+        async def on_new_message(event):
+            if not event.is_private:
+                return
+            text = event.raw_text or ""
+            if not text:
+                return
+            sender = await event.get_sender()
+            phone = getattr(sender, "phone", None)
+            if phone and not phone.startswith("+"):
+                phone = "+" + phone
+            if not phone:
+                phone = f"tg:{sender.id}"
+            sender_name = " ".join(
+                filter(None, [getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])
+            ).strip()
+            await self.publish(
+                "message.incoming",
+                state.account_id,
+                state.workspace_id,
+                {
+                    "phone": phone,
+                    "senderName": sender_name or getattr(sender, "username", "") or phone,
+                    "senderExternalId": str(sender.id),
+                    "externalId": str(event.id),
+                    "body": text,
+                },
+            )
+
+    async def restore_saved_sessions(self):
+        if not TG_API_ID or not TG_API_HASH:
+            print("[tg-worker] TG_API_ID / TG_API_HASH not set, skipping restore")
+            return
+        for meta_file in DATA_DIR.glob("*.meta.json"):
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                await self.connect_session(
+                    meta["accountId"],
+                    meta["workspaceId"],
+                    meta.get("phone", ""),
+                    meta.get("proxyUrl"),
+                    restore_only=True,
+                )
+            except Exception as exc:
+                print(f"[tg-worker] Restore error for {meta_file.name}: {exc}")
+
+    async def connect_session(
+        self,
+        account_id: str,
+        workspace_id: str,
+        phone: str,
+        proxy_url: Optional[str] = None,
+        restore_only: bool = False,
+    ):
+        if not TG_API_ID or not TG_API_HASH:
+            await self.publish(
+                "session.status",
+                account_id,
+                workspace_id,
+                {"status": "ERROR", "error": "Задайте TG_API_ID и TG_API_HASH в переменных окружения Coolify"},
+            )
+            return
+
+        await self.disconnect_session(account_id)
+
+        session_path = str(DATA_DIR / account_id)
+        proxy = parse_proxy(proxy_url)
+        client = TelegramClient(session_path, TG_API_ID, TG_API_HASH, proxy=proxy)
+        state = SessionState(account_id, workspace_id, client, phone=phone)
+        self.sessions[account_id] = state
+
+        try:
+            await client.connect()
+            self._save_meta(account_id, workspace_id, phone, proxy_url)
+
+            if await client.is_user_authorized():
+                me = await client.get_me()
+                self._attach_incoming_handler(state)
+                my_phone = f"+{me.phone}" if me.phone else phone
+                await self.publish(
+                    "session.status",
+                    account_id,
+                    workspace_id,
+                    {"status": "CONNECTED", "phone": my_phone},
+                )
+                return
+
+            if restore_only:
+                await self.publish(
+                    "session.status",
+                    account_id,
+                    workspace_id,
+                    {"status": "DISCONNECTED"},
+                )
+                return
+
+            if not phone:
+                await self.publish(
+                    "session.status",
+                    account_id,
+                    workspace_id,
+                    {"status": "ERROR", "error": "Укажите номер телефона для входа в Telegram"},
+                )
+                return
+
+            sent = await client.send_code_request(phone)
+            state.phone_code_hash = sent.phone_code_hash
+            await self.publish(
+                "session.status",
+                account_id,
+                workspace_id,
+                {"status": "CODE_REQUIRED", "phone": phone},
+            )
+        except Exception as exc:
+            await self.publish(
+                "session.status",
+                account_id,
+                workspace_id,
+                {"status": "ERROR", "error": str(exc)},
+            )
+
+    async def submit_code(self, account_id: str, code: str):
+        state = self.sessions.get(account_id)
+        if not state:
+            return
+        try:
+            await state.client.sign_in(
+                phone=state.phone,
+                code=code,
+                phone_code_hash=state.phone_code_hash,
+            )
+            me = await state.client.get_me()
+            self._attach_incoming_handler(state)
+            my_phone = f"+{me.phone}" if me.phone else state.phone
+            await self.publish(
+                "session.status",
+                state.account_id,
+                state.workspace_id,
+                {"status": "CONNECTED", "phone": my_phone},
+            )
+        except SessionPasswordNeededError:
+            await self.publish(
+                "session.status",
+                state.account_id,
+                state.workspace_id,
+                {"status": "PASSWORD_REQUIRED"},
+            )
+        except Exception as exc:
+            await self.publish(
+                "session.status",
+                state.account_id,
+                state.workspace_id,
+                {"status": "ERROR", "error": str(exc)},
+            )
+
+    async def submit_password(self, account_id: str, password: str):
+        state = self.sessions.get(account_id)
+        if not state:
+            return
+        try:
+            await state.client.sign_in(password=password)
+            me = await state.client.get_me()
+            self._attach_incoming_handler(state)
+            my_phone = f"+{me.phone}" if me.phone else state.phone
+            await self.publish(
+                "session.status",
+                state.account_id,
+                state.workspace_id,
+                {"status": "CONNECTED", "phone": my_phone},
+            )
+        except Exception as exc:
+            await self.publish(
+                "session.status",
+                state.account_id,
+                state.workspace_id,
+                {"status": "ERROR", "error": str(exc)},
+            )
+
+    async def disconnect_session(self, account_id: str):
+        state = self.sessions.pop(account_id, None)
+        if state:
+            try:
+                await state.client.disconnect()
+            except Exception:
+                pass
+
+    async def check_contacts(self, cmd: dict):
+        account_id = cmd["accountId"]
+        workspace_id = cmd["workspaceId"]
+        phones = cmd.get("payload", {}).get("phones", [])
+        state = self.sessions.get(account_id)
+        if not state or not state.client.is_connected():
+            return
+
+        # Small batches + gentle pause to respect Telegram ImportContacts limits
+        batch_size = 15
+        for i in range(0, len(phones), batch_size):
+            batch = phones[i : i + batch_size]
+            input_contacts = [
+                InputPhoneContact(
+                    client_id=random.randint(1, 2**31 - 1),
+                    phone=p,
+                    first_name="Check",
+                    last_name="",
+                )
+                for p in batch
+            ]
+            try:
+                res = await state.client(ImportContactsRequest(input_contacts))
+                found_by_phone = {}
+                users_to_delete = []
+                for u in res.users:
+                    if u.phone:
+                        normalized = "+" + u.phone.lstrip("+")
+                        found_by_phone[normalized] = u
+                        users_to_delete.append(u)
+
+                results = []
+                for p in batch:
+                    u = found_by_phone.get(p)
+                    if u:
+                        results.append(
+                            {
+                                "phone": p,
+                                "exists": True,
+                                "externalId": str(u.id),
+                                "username": u.username or "",
+                            }
+                        )
+                    else:
+                        results.append({"phone": p, "exists": False})
+
+                await self.publish("contacts.check_result", account_id, workspace_id, {"results": results})
+
+                if users_to_delete:
+                    try:
+                        await state.client(DeleteContactsRequest(id=users_to_delete))
+                    except Exception:
+                        pass
+
+                await asyncio.sleep(3)
+            except FloodWaitError as fw:
+                print(f"[tg-worker] FloodWait {fw.seconds}s on check_contacts")
+                await asyncio.sleep(min(fw.seconds, 60))
+            except Exception as exc:
+                print(f"[tg-worker] check_contacts error: {exc}")
+
+    async def send_message(self, cmd: dict):
+        account_id = cmd["accountId"]
+        workspace_id = cmd["workspaceId"]
+        payload = cmd.get("payload", {})
+        message_id = payload.get("messageId")
+        recipient_id = payload.get("recipientId")
+        phone = payload.get("phone", "")
+        tg_user_id = payload.get("tgUserId")
+        body = payload.get("body", "")
+
+        state = self.sessions.get(account_id)
+        if not state or not state.client.is_connected():
+            await self.publish(
+                "message.ack",
+                account_id,
+                workspace_id,
+                {
+                    "messageId": message_id,
+                    "recipientId": recipient_id,
+                    "ok": False,
+                    "error": "Telegram session is not connected",
+                },
+            )
+            return
+
+        try:
+            target = None
+            if tg_user_id:
+                try:
+                    target = await state.client.get_input_entity(int(tg_user_id))
+                except Exception:
+                    target = None
+
+            if target is None and phone:
+                res = await state.client(
+                    ImportContactsRequest(
+                        [
+                            InputPhoneContact(
+                                client_id=random.randint(1, 2**31 - 1),
+                                phone=phone,
+                                first_name=phone,
+                                last_name="",
+                            )
+                        ]
+                    )
+                )
+                if not res.users:
+                    raise ValueError("Пользователь с таким номером не найден в Telegram (или скрыт настройками приватности)")
+                target = res.users[0]
+
+            sent = await state.client.send_message(target, body)
+            await self.publish(
+                "message.ack",
+                account_id,
+                workspace_id,
+                {
+                    "messageId": message_id,
+                    "recipientId": recipient_id,
+                    "ok": True,
+                    "externalId": str(sent.id),
+                },
+            )
+        except Exception as exc:
+            await self.publish(
+                "message.ack",
+                account_id,
+                workspace_id,
+                {
+                    "messageId": message_id,
+                    "recipientId": recipient_id,
+                    "ok": False,
+                    "error": str(exc),
+                },
+            )
+
+
+async def main():
+    rdb = aioredis.from_url(REDIS_URL, decode_responses=True)
+    manager = TelegramManager(rdb)
+    await manager.restore_saved_sessions()
+
+    pubsub = rdb.pubsub()
+    await pubsub.subscribe("worker:cmd:TELEGRAM")
+    print("[tg-worker] Listening on Redis channel worker:cmd:TELEGRAM")
+
+    async for message in pubsub.listen():
+        if message["type"] != "message":
+            continue
+        try:
+            cmd = json.loads(message["data"])
+            cmd_type = cmd.get("type")
+            account_id = cmd.get("accountId")
+            workspace_id = cmd.get("workspaceId")
+            payload = cmd.get("payload") or {}
+
+            if cmd_type == "session.connect":
+                asyncio.create_task(
+                    manager.connect_session(
+                        account_id,
+                        workspace_id,
+                        payload.get("phone") or "",
+                        payload.get("proxyUrl"),
+                    )
+                )
+            elif cmd_type == "session.submit_code":
+                asyncio.create_task(manager.submit_code(account_id, payload.get("code", "")))
+            elif cmd_type == "session.submit_password":
+                asyncio.create_task(manager.submit_password(account_id, payload.get("password", "")))
+            elif cmd_type == "session.disconnect":
+                asyncio.create_task(manager.disconnect_session(account_id))
+            elif cmd_type == "contacts.check":
+                asyncio.create_task(manager.check_contacts(cmd))
+            elif cmd_type == "message.send":
+                asyncio.create_task(manager.send_message(cmd))
+        except Exception as exc:
+            print(f"[tg-worker] Command handling error: {exc}")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

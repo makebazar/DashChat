@@ -1,0 +1,232 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum MemberRole {
+  OWNER
+  ADMIN
+  MANAGER
+}
+
+enum ChannelType {
+  WHATSAPP
+  TELEGRAM
+  MAX
+}
+
+enum AccountStatus {
+  DISCONNECTED
+  CONNECTING
+  QR_READY
+  CODE_REQUIRED
+  PASSWORD_REQUIRED
+  CONNECTED
+  ERROR
+}
+
+enum CampaignStatus {
+  DRAFT
+  RUNNING
+  PAUSED
+  COMPLETED
+}
+
+enum RecipientStatus {
+  PENDING
+  QUEUED
+  SENT
+  FAILED
+  SKIPPED
+  REPLIED
+}
+
+enum ConversationStatus {
+  OPEN
+  IN_PROGRESS
+  CLOSED
+}
+
+enum MessageDirection {
+  INCOMING
+  OUTGOING
+}
+
+enum MessageStatus {
+  PENDING
+  SENT
+  DELIVERED
+  READ
+  FAILED
+}
+
+model Workspace {
+  id        String   @id @default(cuid())
+  name      String
+  plan      String   @default("PRO")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  members       WorkspaceMember[]
+  accounts      ChannelAccount[]
+  contacts      Contact[]
+  campaigns     Campaign[]
+  conversations Conversation[]
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  memberships           WorkspaceMember[]
+  assignedConversations Conversation[]    @relation("AssignedManager")
+}
+
+model WorkspaceMember {
+  id          String     @id @default(cuid())
+  workspaceId String
+  userId      String
+  role        MemberRole @default(MANAGER)
+  createdAt   DateTime   @default(now())
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, userId])
+}
+
+model ChannelAccount {
+  id          String        @id @default(cuid())
+  workspaceId String
+  channel     ChannelType
+  label       String
+  phone       String?
+  status      AccountStatus @default(DISCONNECTED)
+  proxyUrl    String?
+  dailyLimit  Int           @default(200)
+  sentToday   Int           @default(0)
+  lastQr      String?
+  lastError   String?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  workspace     Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  conversations Conversation[]
+  messages      Message[]
+
+  @@index([workspaceId, channel])
+}
+
+model Contact {
+  id          String    @id @default(cuid())
+  workspaceId String
+  phone       String
+  name        String?
+  tags        String[]  @default([])
+  hasWhatsApp Boolean?
+  hasTelegram Boolean?
+  hasMax      Boolean?
+  waJid       String?
+  tgUserId    String?
+  tgUsername  String?
+  checkedAt   DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  workspace     Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  recipients    CampaignRecipient[]
+  conversations Conversation[]
+
+  @@unique([workspaceId, phone])
+  @@index([workspaceId])
+}
+
+model Campaign {
+  id              String         @id @default(cuid())
+  workspaceId     String
+  name            String
+  template        String
+  channelPriority ChannelType[]  @default([TELEGRAM, WHATSAPP])
+  delayMinSec     Int            @default(15)
+  delayMaxSec     Int            @default(45)
+  status          CampaignStatus @default(DRAFT)
+  totalCount      Int            @default(0)
+  sentCount       Int            @default(0)
+  failedCount     Int            @default(0)
+  repliedCount    Int            @default(0)
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  workspace  Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  recipients CampaignRecipient[]
+
+  @@index([workspaceId, status])
+}
+
+model CampaignRecipient {
+  id          String          @id @default(cuid())
+  campaignId  String
+  contactId   String
+  status      RecipientStatus @default(PENDING)
+  usedChannel ChannelType?
+  accountId   String?
+  error       String?
+  sentAt      DateTime?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  contact  Contact  @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  @@unique([campaignId, contactId])
+  @@index([campaignId, status])
+}
+
+model Conversation {
+  id            String             @id @default(cuid())
+  workspaceId   String
+  contactId     String
+  accountId     String
+  channel       ChannelType
+  status        ConversationStatus @default(OPEN)
+  assignedToId  String?
+  unreadCount   Int                @default(0)
+  lastMessage   String?
+  lastMessageAt DateTime           @default(now())
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+
+  workspace  Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  contact    Contact        @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  account    ChannelAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  assignedTo User?          @relation("AssignedManager", fields: [assignedToId], references: [id], onDelete: SetNull)
+  messages   Message[]
+
+  @@unique([workspaceId, contactId, channel, accountId])
+  @@index([workspaceId, lastMessageAt])
+}
+
+model Message {
+  id             String           @id @default(cuid())
+  conversationId String
+  accountId      String
+  direction      MessageDirection
+  body           String
+  status         MessageStatus    @default(PENDING)
+  externalId     String?
+  error          String?
+  createdAt      DateTime         @default(now())
+
+  conversation Conversation   @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  account      ChannelAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+}

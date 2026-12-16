@@ -1,0 +1,282 @@
+import { AccountStatus, ChannelType, MessageDirection, MessageStatus, RecipientStatus } from '@prisma/client';
+import { Server as SocketIOServer } from 'socket.io';
+import { prisma } from './prisma';
+import { redis, redisPub, redisSub } from './redis';
+import { normalizePhone } from './phone';
+
+export interface WorkerCommand {
+  type:
+    | 'session.connect'
+    | 'session.disconnect'
+    | 'session.submit_code'
+    | 'session.submit_password'
+    | 'contacts.check'
+    | 'message.send';
+  accountId: string;
+  workspaceId: string;
+  payload?: Record<string, unknown>;
+}
+
+export interface WorkerEvent {
+  type:
+    | 'session.qr'
+    | 'session.status'
+    | 'contacts.check_result'
+    | 'message.incoming'
+    | 'message.ack';
+  channel: ChannelType;
+  accountId: string;
+  workspaceId: string;
+  payload: Record<string, unknown>;
+}
+
+let ioInstance: SocketIOServer | null = null;
+
+export function setSocketServer(io: SocketIOServer) {
+  ioInstance = io;
+}
+
+export function emitToWorkspace(workspaceId: string, event: string, data: unknown) {
+  if (ioInstance) {
+    ioInstance.to(`workspace:${workspaceId}`).emit(event, data);
+  }
+}
+
+export async function sendWorkerCommand(channel: ChannelType, command: WorkerCommand) {
+  const topic = `worker:cmd:${channel}`;
+  await redisPub.publish(topic, JSON.stringify(command));
+}
+
+export async function startWorkerBridge() {
+  await redisSub.subscribe('worker:events');
+
+  redisSub.on('message', async (channelName, rawMessage) => {
+    if (channelName !== 'worker:events') return;
+    try {
+      const evt = JSON.parse(rawMessage) as WorkerEvent;
+      await handleWorkerEvent(evt);
+    } catch (err) {
+      console.error('[worker-bridge] Failed to handle worker event:', err);
+    }
+  });
+
+  console.log('[worker-bridge] Listening on Redis channel worker:events');
+}
+
+async function handleWorkerEvent(evt: WorkerEvent) {
+  const { type, channel, accountId, workspaceId, payload } = evt;
+
+  switch (type) {
+    case 'session.qr': {
+      const qr = String(payload.qr || '');
+      const updated = await prisma.channelAccount.update({
+        where: { id: accountId },
+        data: { status: AccountStatus.QR_READY, lastQr: qr, lastError: null },
+      });
+      emitToWorkspace(workspaceId, 'account:updated', updated);
+      break;
+    }
+
+    case 'session.status': {
+      const status = payload.status as AccountStatus;
+      const phone = payload.phone ? String(payload.phone) : undefined;
+      const error = payload.error ? String(payload.error) : null;
+
+      const updated = await prisma.channelAccount.update({
+        where: { id: accountId },
+        data: {
+          status,
+          ...(phone ? { phone: normalizePhone(phone) || phone } : {}),
+          lastError: error,
+          ...(status === AccountStatus.CONNECTED ? { lastQr: null } : {}),
+        },
+      });
+      emitToWorkspace(workspaceId, 'account:updated', updated);
+      break;
+    }
+
+    case 'contacts.check_result': {
+      const results = (payload.results as Array<{
+        phone: string;
+        exists: boolean;
+        externalId?: string;
+        username?: string;
+      }>) || [];
+
+      for (const item of results) {
+        const phone = normalizePhone(item.phone);
+        if (!phone) continue;
+
+        const data: Record<string, unknown> = { checkedAt: new Date() };
+        if (channel === ChannelType.WHATSAPP) {
+          data.hasWhatsApp = item.exists;
+          if (item.externalId) data.waJid = item.externalId;
+        } else if (channel === ChannelType.TELEGRAM) {
+          data.hasTelegram = item.exists;
+          if (item.externalId) data.tgUserId = item.externalId;
+          if (item.username) data.tgUsername = item.username;
+        } else if (channel === ChannelType.MAX) {
+          data.hasMax = item.exists;
+        }
+
+        // Cache check result in Redis for 14 days
+        await redis.set(
+          `check:${channel}:${phone}`,
+          JSON.stringify({ exists: item.exists, externalId: item.externalId, username: item.username }),
+          'EX',
+          60 * 60 * 24 * 14
+        );
+
+        const updatedContact = await prisma.contact.updateMany({
+          where: { workspaceId, phone },
+          data,
+        });
+
+        if (updatedContact.count > 0) {
+          const contact = await prisma.contact.findUnique({
+            where: { workspaceId_phone: { workspaceId, phone } },
+          });
+          if (contact) {
+            emitToWorkspace(workspaceId, 'contact:updated', contact);
+          }
+        }
+      }
+      break;
+    }
+
+    case 'message.incoming': {
+      const rawPhone = String(payload.phone || '');
+      const phone = normalizePhone(rawPhone) || rawPhone;
+      const body = String(payload.body || '');
+      const senderName = payload.senderName ? String(payload.senderName) : undefined;
+      const externalId = payload.externalId ? String(payload.externalId) : undefined;
+      const senderExternalId = payload.senderExternalId ? String(payload.senderExternalId) : undefined;
+
+      if (!phone || !body) return;
+
+      // Upsert contact
+      const contact = await prisma.contact.upsert({
+        where: { workspaceId_phone: { workspaceId, phone } },
+        create: {
+          workspaceId,
+          phone,
+          name: senderName,
+          ...(channel === ChannelType.WHATSAPP ? { hasWhatsApp: true, waJid: senderExternalId } : {}),
+          ...(channel === ChannelType.TELEGRAM ? { hasTelegram: true, tgUserId: senderExternalId } : {}),
+        },
+        update: {
+          ...(senderName ? { name: senderName } : {}),
+          ...(channel === ChannelType.WHATSAPP ? { hasWhatsApp: true, ...(senderExternalId ? { waJid: senderExternalId } : {}) } : {}),
+          ...(channel === ChannelType.TELEGRAM ? { hasTelegram: true, ...(senderExternalId ? { tgUserId: senderExternalId } : {}) } : {}),
+        },
+      });
+
+      // Upsert conversation
+      const conversation = await prisma.conversation.upsert({
+        where: {
+          workspaceId_contactId_channel_accountId: {
+            workspaceId,
+            contactId: contact.id,
+            channel,
+            accountId,
+          },
+        },
+        create: {
+          workspaceId,
+          contactId: contact.id,
+          accountId,
+          channel,
+          unreadCount: 1,
+          lastMessage: body.slice(0, 200),
+          lastMessageAt: new Date(),
+        },
+        update: {
+          unreadCount: { increment: 1 },
+          lastMessage: body.slice(0, 200),
+          lastMessageAt: new Date(),
+          status: 'OPEN',
+        },
+        include: {
+          contact: true,
+          account: { select: { id: true, label: true, channel: true, phone: true } },
+        },
+      });
+
+      const message = await prisma.message.create({
+        data: {
+          conversationId: conversation.id,
+          accountId,
+          direction: MessageDirection.INCOMING,
+          body,
+          status: MessageStatus.DELIVERED,
+          externalId,
+        },
+      });
+
+      // Mark any sent campaign recipient for this contact as REPLIED
+      const recentRecipients = await prisma.campaignRecipient.findMany({
+        where: { contactId: contact.id, status: RecipientStatus.SENT },
+      });
+      for (const rec of recentRecipients) {
+        await prisma.$transaction([
+          prisma.campaignRecipient.update({
+            where: { id: rec.id },
+            data: { status: RecipientStatus.REPLIED },
+          }),
+          prisma.campaign.update({
+            where: { id: rec.campaignId },
+            data: { repliedCount: { increment: 1 } },
+          }),
+        ]);
+      }
+
+      emitToWorkspace(workspaceId, 'message:new', { conversation, message });
+      break;
+    }
+
+    case 'message.ack': {
+      const messageId = payload.messageId ? String(payload.messageId) : undefined;
+      const recipientId = payload.recipientId ? String(payload.recipientId) : undefined;
+      const ok = Boolean(payload.ok);
+      const externalId = payload.externalId ? String(payload.externalId) : undefined;
+      const error = payload.error ? String(payload.error) : undefined;
+
+      if (messageId) {
+        const updatedMsg = await prisma.message.update({
+          where: { id: messageId },
+          data: {
+            status: ok ? MessageStatus.SENT : MessageStatus.FAILED,
+            ...(externalId ? { externalId } : {}),
+            ...(error ? { error } : {}),
+          },
+        });
+        emitToWorkspace(workspaceId, 'message:updated', updatedMsg);
+      }
+
+      if (recipientId) {
+        const rec = await prisma.campaignRecipient.findUnique({ where: { id: recipientId } });
+        if (rec) {
+          await prisma.$transaction([
+            prisma.campaignRecipient.update({
+              where: { id: recipientId },
+              data: {
+                status: ok ? RecipientStatus.SENT : RecipientStatus.FAILED,
+                sentAt: ok ? new Date() : undefined,
+                error: ok ? null : error || 'Send failed',
+              },
+            }),
+            prisma.campaign.update({
+              where: { id: rec.campaignId },
+              data: ok ? { sentCount: { increment: 1 } } : { failedCount: { increment: 1 } },
+            }),
+          ]);
+          const updatedCampaign = await prisma.campaign.findUnique({ where: { id: rec.campaignId } });
+          if (updatedCampaign) {
+            emitToWorkspace(workspaceId, 'campaign:updated', updatedCampaign);
+          }
+        }
+      }
+      break;
+    }
+  }
+}

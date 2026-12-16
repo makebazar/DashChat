@@ -1,0 +1,14 @@
+node_modules/
+.next/
+dist/
+.env
+.env.local
+*.db
+*.db-shm
+*.db-wal
+*.session
+*.session-journal
+__pycache__/
+.venv/
+venv/
+data/

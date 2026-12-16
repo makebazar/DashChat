@@ -1,0 +1,175 @@
+import { AccountStatus, ChannelType } from '@prisma/client';
+import { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { prisma } from '../lib/prisma';
+import { requireAuth } from '../lib/auth';
+import { normalizePhone } from '../lib/phone';
+import { redis } from '../lib/redis';
+import { emitToWorkspace, sendWorkerCommand } from '../lib/worker-bridge';
+
+const importContactsSchema = z.object({
+  contacts: z
+    .array(
+      z.object({
+        phone: z.string(),
+        name: z.string().optional(),
+        tags: z.array(z.string()).optional(),
+      })
+    )
+    .min(1)
+    .max(5000),
+});
+
+const checkContactsSchema = z.object({
+  contactIds: z.array(z.string()).optional(),
+  channels: z.array(z.nativeEnum(ChannelType)).default([ChannelType.WHATSAPP, ChannelType.TELEGRAM]),
+});
+
+export async function contactRoutes(app: FastifyInstance) {
+  app.get('/api/contacts', { preHandler: requireAuth }, async (request) => {
+    const { workspaceId } = request.auth!;
+    const query = request.query as { search?: string; channel?: string; tag?: string };
+
+    const where: Record<string, unknown> = { workspaceId };
+    if (query.search) {
+      where.OR = [
+        { phone: { contains: query.search, mode: 'insensitive' } },
+        { name: { contains: query.search, mode: 'insensitive' } },
+      ];
+    }
+    if (query.channel === 'WHATSAPP') where.hasWhatsApp = true;
+    if (query.channel === 'TELEGRAM') where.hasTelegram = true;
+    if (query.tag) where.tags = { has: query.tag };
+
+    return prisma.contact.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      take: 500,
+    });
+  });
+
+  app.post('/api/contacts/import', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const parsed = importContactsSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: parsed.error.flatten() });
+    }
+
+    let imported = 0;
+    let skipped = 0;
+
+    for (const item of parsed.data.contacts) {
+      const phone = normalizePhone(item.phone);
+      if (!phone) {
+        skipped++;
+        continue;
+      }
+      await prisma.contact.upsert({
+        where: { workspaceId_phone: { workspaceId, phone } },
+        create: {
+          workspaceId,
+          phone,
+          name: item.name?.trim() || null,
+          tags: item.tags || [],
+        },
+        update: {
+          ...(item.name ? { name: item.name.trim() } : {}),
+          ...(item.tags && item.tags.length > 0 ? { tags: item.tags } : {}),
+        },
+      });
+      imported++;
+    }
+
+    return { imported, skipped };
+  });
+
+  app.post('/api/contacts/check', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const parsed = checkContactsSchema.safeParse(request.body || {});
+    if (!parsed.success) {
+      return reply.status(400).send({ error: parsed.error.flatten() });
+    }
+    const { contactIds, channels } = parsed.data;
+
+    const contacts = await prisma.contact.findMany({
+      where: {
+        workspaceId,
+        ...(contactIds && contactIds.length > 0 ? { id: { in: contactIds } } : {}),
+      },
+      take: 500,
+    });
+
+    if (contacts.length === 0) {
+      return reply.status(400).send({ error: 'Нет контактов для проверки' });
+    }
+
+    const queued: Record<string, number> = {};
+    const fromCache: Record<string, number> = {};
+    const errors: string[] = [];
+
+    for (const channel of channels) {
+      const account = await prisma.channelAccount.findFirst({
+        where: { workspaceId, channel, status: AccountStatus.CONNECTED },
+      });
+
+      const phonesToQuery: string[] = [];
+      let cachedHits = 0;
+
+      for (const c of contacts) {
+        const cachedRaw = await redis.get(`check:${channel}:${c.phone}`);
+        if (cachedRaw) {
+          const cached = JSON.parse(cachedRaw) as {
+            exists: boolean;
+            externalId?: string;
+            username?: string;
+          };
+          const updateData: Record<string, unknown> = { checkedAt: new Date() };
+          if (channel === ChannelType.WHATSAPP) {
+            updateData.hasWhatsApp = cached.exists;
+            if (cached.externalId) updateData.waJid = cached.externalId;
+          } else if (channel === ChannelType.TELEGRAM) {
+            updateData.hasTelegram = cached.exists;
+            if (cached.externalId) updateData.tgUserId = cached.externalId;
+            if (cached.username) updateData.tgUsername = cached.username;
+          }
+          const updated = await prisma.contact.update({
+            where: { id: c.id },
+            data: updateData,
+          });
+          emitToWorkspace(workspaceId, 'contact:updated', updated);
+          cachedHits++;
+        } else {
+          phonesToQuery.push(c.phone);
+        }
+      }
+
+      fromCache[channel] = cachedHits;
+
+      if (phonesToQuery.length > 0) {
+        if (!account) {
+          errors.push(`Нет подключённого аккаунта для ${channel}`);
+          queued[channel] = 0;
+          continue;
+        }
+        await sendWorkerCommand(channel, {
+          type: 'contacts.check',
+          accountId: account.id,
+          workspaceId,
+          payload: { phones: phonesToQuery },
+        });
+        queued[channel] = phonesToQuery.length;
+      } else {
+        queued[channel] = 0;
+      }
+    }
+
+    return { total: contacts.length, queued, fromCache, errors };
+  });
+
+  app.delete('/api/contacts/:id', { preHandler: requireAuth }, async (request) => {
+    const { workspaceId } = request.auth!;
+    const { id } = request.params as { id: string };
+    await prisma.contact.deleteMany({ where: { id, workspaceId } });
+    return { ok: true };
+  });
+}
