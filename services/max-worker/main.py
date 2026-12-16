@@ -7,6 +7,33 @@ from typing import Dict, Optional
 import redis.asyncio as aioredis
 from pymax import ExtraConfig, Message, QrAuthFlow, WebClient
 
+
+def patch_pymax_models():
+    """MAX server sometimes omits 'intent' in CALLBACK inline keyboard buttons."""
+    try:
+        from pymax.types.domain.attachments.keyboards import inline as kb
+        from pymax.types.domain.attachments import InlineKeyboardAttachment
+        from pymax.types.domain.message import Message as PymaxMessage
+        from pymax.types.domain.chat import Chat as PymaxChat
+        from pymax.types.domain.login import LoginResponse
+
+        for name in dir(kb):
+            cls = getattr(kb, name)
+            if isinstance(cls, type) and hasattr(cls, "model_fields") and "intent" in cls.model_fields:
+                f = cls.model_fields["intent"]
+                f.annotation = Optional[f.annotation]
+                f.default = None
+                cls.model_rebuild(force=True)
+
+        for model in (kb.InlineKeyboard, InlineKeyboardAttachment, PymaxMessage, PymaxChat, LoginResponse):
+            model.model_rebuild(force=True)
+        print("[max-worker] Patched PyMax inline keyboard button models")
+    except Exception as exc:
+        print(f"[max-worker] Warning: failed to patch PyMax models: {exc}")
+
+
+patch_pymax_models()
+
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 DATA_DIR = Path(os.getenv("DATA_DIR", "./data/sessions"))
 
