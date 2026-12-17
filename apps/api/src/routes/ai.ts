@@ -10,6 +10,7 @@ import {
   getOrCreateAiSettings,
   resolveEscalationWithAi,
 } from '../lib/ai';
+import { testTelegramManagerBot } from '../lib/tg-manager-bot';
 
 const updateAiSettingsSchema = z.object({
   provider: z.string().max(64).optional(),
@@ -47,8 +48,19 @@ const updateAiSettingsSchema = z.object({
   escalationEnabled: z.boolean().optional(),
   escalationTopics: z.string().max(4000).optional(),
   escalationClientPhrase: z.string().max(1000).optional(),
+  tgNotifyBotToken: z.string().max(300).nullable().optional(),
+  tgNotifyChatId: z.string().max(128).nullable().optional(),
   memoryEnabled: z.boolean().optional(),
   memoryInstructions: z.string().max(4000).optional(),
+  autoTagsEnabled: z.boolean().optional(),
+  autoTagsList: z.array(z.string()).max(30).optional(),
+  debounceSec: z.coerce.number().optional(),
+  splitLongReplies: z.boolean().optional(),
+  visionEnabled: z.boolean().optional(),
+  followUpEnabled: z.boolean().optional(),
+  followUpDelayMinutes: z.coerce.number().optional(),
+  followUpMaxCount: z.coerce.number().optional(),
+  followUpPrompt: z.string().max(4000).optional(),
   copilotEnabled: z.boolean().optional(),
   campaignRewritePrompt: z.string().max(8000).optional(),
 });
@@ -58,14 +70,22 @@ function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
 
+function maskSecret(secret?: string | null): string {
+  if (!secret) return '';
+  if (secret.length <= 10) return '•••';
+  return `${secret.slice(0, 6)}...${secret.slice(-4)}`;
+}
+
 export async function aiRoutes(app: FastifyInstance) {
   app.get('/api/ai/settings', { preHandler: requireAuth }, async (request) => {
     const { workspaceId } = request.auth!;
     const settings = await getOrCreateAiSettings(workspaceId);
     return {
       ...settings,
-      apiKey: settings.apiKey ? `${settings.apiKey.slice(0, 6)}...${settings.apiKey.slice(-4)}` : '',
+      apiKey: maskSecret(settings.apiKey),
       hasApiKey: Boolean(settings.apiKey),
+      tgNotifyBotToken: maskSecret(settings.tgNotifyBotToken),
+      hasTgNotifyBotToken: Boolean(settings.tgNotifyBotToken),
     };
   });
 
@@ -84,14 +104,24 @@ export async function aiRoutes(app: FastifyInstance) {
     const existing = await getOrCreateAiSettings(workspaceId);
     const data = parsed.data;
 
-    // Do not overwrite real apiKey with masked preview string
+    // Do not overwrite real secrets with masked preview strings
     let nextApiKey: string | null | undefined = undefined;
     if (data.apiKey !== undefined) {
       const trimmed = (data.apiKey || '').trim();
       if (trimmed === '') {
         nextApiKey = null;
-      } else if (!trimmed.includes('...')) {
+      } else if (!trimmed.includes('...') && trimmed !== '•••') {
         nextApiKey = trimmed;
+      }
+    }
+
+    let nextTgToken: string | null | undefined = undefined;
+    if (data.tgNotifyBotToken !== undefined) {
+      const trimmed = (data.tgNotifyBotToken || '').trim();
+      if (trimmed === '') {
+        nextTgToken = null;
+      } else if (!trimmed.includes('...') && trimmed !== '•••') {
+        nextTgToken = trimmed;
       }
     }
 
@@ -140,8 +170,27 @@ export async function aiRoutes(app: FastifyInstance) {
         ...(data.escalationClientPhrase !== undefined
           ? { escalationClientPhrase: data.escalationClientPhrase }
           : {}),
+        ...(nextTgToken !== undefined ? { tgNotifyBotToken: nextTgToken } : {}),
+        ...(data.tgNotifyChatId !== undefined
+          ? { tgNotifyChatId: data.tgNotifyChatId?.trim() || null }
+          : {}),
         ...(data.memoryEnabled !== undefined ? { memoryEnabled: data.memoryEnabled } : {}),
         ...(data.memoryInstructions !== undefined ? { memoryInstructions: data.memoryInstructions } : {}),
+        ...(data.autoTagsEnabled !== undefined ? { autoTagsEnabled: data.autoTagsEnabled } : {}),
+        ...(data.autoTagsList !== undefined
+          ? { autoTagsList: data.autoTagsList.map((s) => s.trim()).filter(Boolean).slice(0, 30) }
+          : {}),
+        ...(data.debounceSec !== undefined ? { debounceSec: Math.round(clamp(data.debounceSec, 0, 30)) } : {}),
+        ...(data.splitLongReplies !== undefined ? { splitLongReplies: data.splitLongReplies } : {}),
+        ...(data.visionEnabled !== undefined ? { visionEnabled: data.visionEnabled } : {}),
+        ...(data.followUpEnabled !== undefined ? { followUpEnabled: data.followUpEnabled } : {}),
+        ...(data.followUpDelayMinutes !== undefined
+          ? { followUpDelayMinutes: Math.round(clamp(data.followUpDelayMinutes, 5, 10080)) }
+          : {}),
+        ...(data.followUpMaxCount !== undefined
+          ? { followUpMaxCount: Math.round(clamp(data.followUpMaxCount, 1, 5)) }
+          : {}),
+        ...(data.followUpPrompt !== undefined ? { followUpPrompt: data.followUpPrompt } : {}),
         ...(data.copilotEnabled !== undefined ? { copilotEnabled: data.copilotEnabled } : {}),
         ...(data.campaignRewritePrompt !== undefined ? { campaignRewritePrompt: data.campaignRewritePrompt } : {}),
       },
@@ -149,9 +198,35 @@ export async function aiRoutes(app: FastifyInstance) {
 
     return {
       ...updated,
-      apiKey: updated.apiKey ? `${updated.apiKey.slice(0, 6)}...${updated.apiKey.slice(-4)}` : '',
+      apiKey: maskSecret(updated.apiKey),
       hasApiKey: Boolean(updated.apiKey),
+      tgNotifyBotToken: maskSecret(updated.tgNotifyBotToken),
+      hasTgNotifyBotToken: Boolean(updated.tgNotifyBotToken),
     };
+  });
+
+  app.post('/api/ai/test-tg-notify', { preHandler: requireAuth }, async (request) => {
+    const { workspaceId } = request.auth!;
+    const body = (request.body as { tgNotifyBotToken?: string; tgNotifyChatId?: string }) || {};
+    const saved = await getOrCreateAiSettings(workspaceId);
+    const token =
+      body.tgNotifyBotToken && !body.tgNotifyBotToken.includes('...') && body.tgNotifyBotToken !== '•••'
+        ? body.tgNotifyBotToken.trim()
+        : saved.tgNotifyBotToken;
+    const chatId = body.tgNotifyChatId?.trim() || saved.tgNotifyChatId;
+
+    if (!token || !chatId) {
+      return { ok: false, error: 'Укажите токен Telegram-бота и Chat ID' };
+    }
+    try {
+      await testTelegramManagerBot(token, chatId);
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Ошибка отправки в Telegram',
+      };
+    }
   });
 
   app.post('/api/ai/test-connection', { preHandler: requireAuth }, async (request) => {

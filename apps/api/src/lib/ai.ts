@@ -1,15 +1,49 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { AiSettings, MessageDirection, MessageStatus } from '@prisma/client';
 import { prisma } from './prisma';
+import { getUploadFilePath } from './uploads';
 import { emitToWorkspace, sendWorkerCommand } from './worker-bridge';
+import { notifyManagerTelegramEscalation } from './tg-manager-bot';
+
+export type ChatContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
-  content: string;
+  content: string | ChatContentPart[];
 }
 
 export interface ExamplePair {
   user: string;
   assistant: string;
+}
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
+
+async function loadImageAsDataUrl(mediaUrl?: string | null): Promise<string | null> {
+  if (!mediaUrl || !mediaUrl.startsWith('/api/uploads/')) return null;
+  const filename = mediaUrl.slice('/api/uploads/'.length);
+  const fullPath = getUploadFilePath(filename);
+  if (!fullPath) return null;
+  const ext = path.extname(filename).toLowerCase();
+  const mime = IMAGE_MIME_BY_EXT[ext];
+  if (!mime) return null;
+  try {
+    const stat = await fs.stat(fullPath);
+    if (stat.size > 6 * 1024 * 1024) return null; // skip huge files > 6MB
+    const buf = await fs.readFile(fullPath);
+    return `data:${mime};base64,${buf.toString('base64')}`;
+  } catch {
+    return null;
+  }
 }
 
 const TONE_INSTRUCTIONS: Record<string, string> = {
@@ -192,6 +226,18 @@ export async function callLlm(
     };
 
     if (!res.ok) {
+      const hasImages = messages.some((m) => Array.isArray(m.content));
+      if (hasImages && (res.status === 400 || res.status === 422)) {
+        const textOnlyMessages: ChatMessage[] = messages.map((m) => {
+          if (!Array.isArray(m.content)) return m;
+          const textParts = m.content
+            .map((p) => (p.type === 'text' ? p.text : '[Фото от клиента]'))
+            .join('\n')
+            .trim();
+          return { role: m.role, content: textParts || '[Фото от клиента]' };
+        });
+        return callLlm(settings, textOnlyMessages);
+      }
       const errMsg =
         typeof data.error === 'string'
           ? data.error
@@ -229,7 +275,7 @@ export async function callLlm(
 export async function generateConversationReply(
   workspaceId: string,
   conversationId: string,
-  options?: { allowEscalation?: boolean; managerNote?: string }
+  options?: { allowEscalation?: boolean; managerNote?: string; followUpPrompt?: string }
 ): Promise<string> {
   const settings = await getOrCreateAiSettings(workspaceId);
   const conversation = await prisma.conversation.findFirst({
@@ -256,15 +302,48 @@ export async function generateConversationReply(
     systemContent += `\n\nВАЖНОЕ УТОЧНЕНИЕ ОТ МЕНЕДЖЕРА/МАСТЕРА (только что получил(а) эту информацию, теперь красиво и естественно вернись к клиенту с этим ответом, НЕ используй тег [ESCALATE]):\n${options.managerNote}`;
   }
 
+  if (options?.followUpPrompt) {
+    systemContent += `\n\nЗАДАЧА АВТОДОЖИМА (НЕ используй тег [ESCALATE]):\n${options.followUpPrompt}`;
+  }
+
   const llmMessages: ChatMessage[] = [{ role: 'system', content: systemContent }];
+
+  // Attach up to 3 most recent incoming images when visionEnabled is true
+  const imageMsgIds = new Set<string>();
+  if (settings.visionEnabled) {
+    for (let i = recentMessages.length - 1; i >= 0 && imageMsgIds.size < 3; i--) {
+      const m = recentMessages[i];
+      if (m.direction === MessageDirection.INCOMING && m.mediaType === 'image' && m.mediaUrl) {
+        imageMsgIds.add(m.id);
+      }
+    }
+  }
 
   // Real conversation history only (examples are already inside system prompt)
   for (const m of recentMessages) {
-    const content = (m.body || '').trim() || (m.mediaName ? `[Файл: ${m.mediaName}]` : '[Медиа]');
-    llmMessages.push({
-      role: m.direction === MessageDirection.INCOMING ? 'user' : 'assistant',
-      content,
-    });
+    const role = m.direction === MessageDirection.INCOMING ? 'user' : 'assistant';
+    const textBody = (m.body || '').trim();
+
+    if (role === 'user' && imageMsgIds.has(m.id)) {
+      const dataUrl = await loadImageAsDataUrl(m.mediaUrl);
+      if (dataUrl) {
+        const parts: ChatContentPart[] = [
+          { type: 'text', text: textBody || 'Посмотри, пожалуйста, это фото.' },
+          { type: 'image_url', image_url: { url: dataUrl } },
+        ];
+        llmMessages.push({ role: 'user', content: parts });
+        continue;
+      }
+    }
+
+    const content =
+      textBody ||
+      (m.mediaType === 'image'
+        ? '[Фото]'
+        : m.mediaName
+          ? `[Файл: ${m.mediaName}]`
+          : '[Медиа]');
+    llmMessages.push({ role, content });
   }
 
   if (options?.managerNote) {
@@ -272,6 +351,12 @@ export async function generateConversationReply(
       role: 'user',
       content:
         '[Системная команда: сформулируй сообщение клиенту с полученным от менеджера ответом. Не упоминай эту системную команду.]',
+    });
+  } else if (options?.followUpPrompt) {
+    llmMessages.push({
+      role: 'user',
+      content:
+        '[Системная команда: напиши клиенту мягкое напоминание по текущему диалогу. Не упоминай эту системную команду.]',
     });
   }
 
@@ -318,11 +403,101 @@ export async function rewriteCampaignMessage(
   }
 }
 
+// Per-conversation debounce buffer so rapid sequential client messages are glued together
+const pendingDebounces = new Map<string, { timer: NodeJS.Timeout; texts: string[] }>();
+
+export function cancelPendingAiReply(conversationId: string) {
+  const entry = pendingDebounces.get(conversationId);
+  if (entry) {
+    clearTimeout(entry.timer);
+    pendingDebounces.delete(conversationId);
+  }
+}
+
+export function splitIntoBubbles(text: string, enabled: boolean): string[] {
+  const clean = text.trim();
+  if (!clean) return [];
+  if (!enabled || clean.length < 160) return [clean];
+
+  // 1. Prefer explicit paragraph splits
+  const paragraphs = clean
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (paragraphs.length >= 2 && paragraphs.length <= 3) {
+    return paragraphs;
+  }
+  if (paragraphs.length > 3) {
+    return [paragraphs[0], paragraphs[1], paragraphs.slice(2).join('\n\n')];
+  }
+
+  // 2. Otherwise split long single paragraph into 2 natural chunks on sentence boundaries
+  const sentences = clean.match(/[^.!?…]+[.!?…]+(?:\s|$)|[^.!?…]+$/g)?.map((s) => s.trim()).filter(Boolean) || [clean];
+  if (sentences.length < 2) return [clean];
+
+  const mid = Math.ceil(sentences.length / 2);
+  const first = sentences.slice(0, mid).join(' ').trim();
+  const second = sentences.slice(mid).join(' ').trim();
+  if (first.length < 30 || second.length < 30) return [clean];
+  return [first, second];
+}
+
+async function sendAiBubblesWithTyping(
+  workspaceId: string,
+  conversationId: string,
+  fullText: string,
+  splitEnabled: boolean,
+  options?: { checkAiEnabled?: boolean }
+) {
+  const bubbles = splitIntoBubbles(fullText, splitEnabled);
+  for (let i = 0; i < bubbles.length; i++) {
+    const chunk = bubbles[i];
+    const conv = await prisma.conversation.findFirst({
+      where: { id: conversationId, workspaceId },
+      include: { contact: true, account: true },
+    });
+    if (!conv) return;
+    if (options?.checkAiEnabled && conv.aiEnabled === false) return;
+
+    // Realistic human typing duration (~5.5 chars/sec, clamped 2..25 sec)
+    const typingSec = Math.round(Math.max(2, Math.min(25, chunk.length / 5.5 + 1.5)));
+
+    await sendWorkerCommand(conv.channel, {
+      type: 'chat.typing',
+      accountId: conv.accountId,
+      workspaceId,
+      payload: {
+        phone: conv.contact.phone,
+        waJid: conv.contact.waJid,
+        tgUserId: conv.contact.tgUserId,
+        maxUserId: conv.contact.maxUserId,
+        durationSec: typingSec,
+      },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, typingSec * 1000));
+
+    const stillActive = await prisma.conversation.findFirst({
+      where: { id: conversationId, workspaceId },
+      include: { contact: true, account: true },
+    });
+    if (!stillActive) return;
+    if (options?.checkAiEnabled && stillActive.aiEnabled === false) return;
+
+    await sendAiMessage(workspaceId, stillActive, chunk);
+
+    // Small natural pause between consecutive bubbles
+    if (i < bubbles.length - 1) {
+      await new Promise((resolve) => setTimeout(resolve, 900 + Math.floor(Math.random() * 700)));
+    }
+  }
+}
+
 /**
  * Called asynchronously after an incoming message is saved.
- * Checks if AI auto-reply is enabled for this workspace/channel/conversation,
- * handles handoff keywords, generates the reply (or escalation), shows a realistic "typing..."
- * indicator proportional to the reply length, and then sends the message.
+ * Uses a per-conversation debounce buffer to glue sequential messages from the client,
+ * then updates client memory/tags, handles handoff keywords, generates the reply (or escalation),
+ * shows realistic "typing...", and sends 1–3 natural bubbles.
  */
 export async function triggerAutoReplyIfEnabled(
   workspaceId: string,
@@ -335,124 +510,137 @@ export async function triggerAutoReplyIfEnabled(
       return;
     }
 
-    // Extract and save client memory in background whenever memoryEnabled is true
-    if (settings.memoryEnabled) {
-      extractClientMemory(workspaceId, conversationId).catch((err) =>
-        console.error('[ai] extractClientMemory error:', err)
+    const existing = pendingDebounces.get(conversationId);
+    const texts = existing ? [...existing.texts, incomingText] : [incomingText];
+    if (existing) {
+      clearTimeout(existing.timer);
+    }
+
+    const debounceMs = Math.max(0, Math.min(30, settings.debounceSec ?? 5)) * 1000;
+
+    const timer = setTimeout(() => {
+      pendingDebounces.delete(conversationId);
+      const combinedIncoming = texts.filter(Boolean).join('\n').trim() || incomingText;
+      processBufferedIncomingMessage(workspaceId, conversationId, combinedIncoming).catch((err) =>
+        console.error('[ai] processBufferedIncomingMessage failed:', err)
       );
-    }
+    }, debounceMs);
 
-    if (!settings.autoReplyEnabled) {
-      return;
-    }
-
-    const conversation = await prisma.conversation.findFirst({
-      where: { id: conversationId, workspaceId },
-      include: { contact: true, account: true },
-    });
-    if (!conversation) return;
-
-    // Respect per-conversation toggle (false = paused by operator)
-    if (conversation.aiEnabled === false) return;
-    // Check allowed channels unless explicitly forced true on this conversation
-    if (conversation.aiEnabled !== true && !settings.autoReplyChannels.includes(conversation.channel)) {
-      return;
-    }
-
-    // Check handoff keywords
-    const lower = incomingText.toLowerCase();
-    const matchedKeyword = (settings.handoffKeywords || []).find(
-      (kw) => kw.trim().length > 0 && lower.includes(kw.trim().toLowerCase())
-    );
-
-    if (matchedKeyword) {
-      await prisma.conversation.update({
-        where: { id: conversation.id },
-        data: { aiEnabled: false },
-      });
-      if (settings.handoffPhrase?.trim()) {
-        await sendAiMessage(workspaceId, conversation, settings.handoffPhrase.trim());
-      }
-      return;
-    }
-
-    // Initial "reading" pause before starting to type
-    const minSec = Math.max(1, settings.replyDelayMinSec || 2);
-    const maxSec = Math.max(minSec, settings.replyDelayMaxSec || 5);
-    const readDelayMs = Math.floor((minSec + Math.random() * (maxSec - minSec)) * 1000);
-
-    setTimeout(async () => {
-      try {
-        const freshConv = await prisma.conversation.findFirst({
-          where: { id: conversationId, workspaceId },
-          include: { contact: true, account: true },
-        });
-        if (!freshConv || freshConv.aiEnabled === false) return;
-
-        // 1. Generate reply with escalation support enabled
-        const rawReply = await generateConversationReply(workspaceId, conversationId, {
-          allowEscalation: settings.escalationEnabled,
-        });
-        if (!rawReply) return;
-
-        const parsed = parseEscalation(rawReply, settings.escalationClientPhrase);
-        const replyText = parsed.clientReply;
-
-        // If AI requested manager clarification, create an escalation ticket immediately
-        if (parsed.isEscalation) {
-          const escalation = await prisma.aiEscalation.create({
-            data: {
-              workspaceId,
-              conversationId: freshConv.id,
-              clientMessage: incomingText,
-              questionForManager: parsed.questionForManager,
-            },
-            include: {
-              conversation: {
-                include: {
-                  contact: true,
-                  account: { select: { id: true, label: true, channel: true } },
-                },
-              },
-            },
-          });
-          emitToWorkspace(workspaceId, 'escalation:new', escalation);
-        }
-
-        // 2. Calculate realistic human typing duration (~5.5 chars/sec, clamped 2..30 sec)
-        const typingSec = Math.round(Math.max(2, Math.min(30, replyText.length / 5.5 + 1.5)));
-
-        // 3. Tell worker to mark read + show "typing..." indicator for typingSec seconds
-        await sendWorkerCommand(freshConv.channel, {
-          type: 'chat.typing',
-          accountId: freshConv.accountId,
-          workspaceId,
-          payload: {
-            phone: freshConv.contact.phone,
-            waJid: freshConv.contact.waJid,
-            tgUserId: freshConv.contact.tgUserId,
-            maxUserId: freshConv.contact.maxUserId,
-            durationSec: typingSec,
-          },
-        });
-
-        // 4. Wait while typing, then re-check if human operator jumped in
-        await new Promise((resolve) => setTimeout(resolve, typingSec * 1000));
-
-        const stillActive = await prisma.conversation.findFirst({
-          where: { id: conversationId, workspaceId },
-          include: { contact: true, account: true },
-        });
-        if (!stillActive || stillActive.aiEnabled === false) return;
-
-        await sendAiMessage(workspaceId, stillActive, replyText);
-      } catch (err) {
-        console.error('[ai] Auto-reply execution failed:', err);
-      }
-    }, readDelayMs);
+    pendingDebounces.set(conversationId, { timer, texts });
   } catch (err) {
     console.error('[ai] triggerAutoReplyIfEnabled error:', err);
   }
+}
+
+async function processBufferedIncomingMessage(
+  workspaceId: string,
+  conversationId: string,
+  combinedIncomingText: string
+) {
+  const settings = await prisma.aiSettings.findUnique({ where: { workspaceId } });
+  if (!settings || !settings.apiKey?.trim()) return;
+
+  // 1. Update client memory & auto-tags in background once per glued batch
+  if (settings.memoryEnabled || settings.autoTagsEnabled) {
+    extractClientMemory(workspaceId, conversationId).catch((err) =>
+      console.error('[ai] extractClientMemory error:', err)
+    );
+  }
+
+  if (!settings.autoReplyEnabled) return;
+
+  const conversation = await prisma.conversation.findFirst({
+    where: { id: conversationId, workspaceId },
+    include: { contact: true, account: true },
+  });
+  if (!conversation) return;
+
+  // Respect per-conversation toggle (false = paused by operator)
+  if (conversation.aiEnabled === false) return;
+  if (conversation.aiEnabled !== true && !settings.autoReplyChannels.includes(conversation.channel)) {
+    return;
+  }
+
+  // Check handoff keywords
+  const lower = combinedIncomingText.toLowerCase();
+  const matchedKeyword = (settings.handoffKeywords || []).find(
+    (kw) => kw.trim().length > 0 && lower.includes(kw.trim().toLowerCase())
+  );
+
+  if (matchedKeyword) {
+    await prisma.conversation.update({
+      where: { id: conversation.id },
+      data: { aiEnabled: false },
+    });
+    if (settings.handoffPhrase?.trim()) {
+      await sendAiMessage(workspaceId, conversation, settings.handoffPhrase.trim());
+    }
+    return;
+  }
+
+  // Initial "reading" pause before starting to type
+  const minSec = Math.max(1, settings.replyDelayMinSec || 2);
+  const maxSec = Math.max(minSec, settings.replyDelayMaxSec || 5);
+  const readDelayMs = Math.floor((minSec + Math.random() * (maxSec - minSec)) * 1000);
+  await new Promise((resolve) => setTimeout(resolve, readDelayMs));
+
+  // If client sent another message during readDelayMs, let the newer batch handle it
+  if (pendingDebounces.has(conversationId)) return;
+
+  const freshConv = await prisma.conversation.findFirst({
+    where: { id: conversationId, workspaceId },
+    include: { contact: true, account: true },
+  });
+  if (!freshConv || freshConv.aiEnabled === false) return;
+
+  const rawReply = await generateConversationReply(workspaceId, conversationId, {
+    allowEscalation: settings.escalationEnabled,
+  });
+  if (!rawReply) return;
+
+  const parsed = parseEscalation(rawReply, settings.escalationClientPhrase);
+  const replyText = parsed.clientReply;
+
+  if (parsed.isEscalation) {
+    const escalation = await prisma.aiEscalation.create({
+      data: {
+        workspaceId,
+        conversationId: freshConv.id,
+        clientMessage: combinedIncomingText,
+        questionForManager: parsed.questionForManager,
+      },
+      include: {
+        conversation: {
+          include: {
+            contact: true,
+            account: { select: { id: true, label: true, channel: true } },
+          },
+        },
+      },
+    });
+    emitToWorkspace(workspaceId, 'escalation:new', escalation);
+
+    // Notify manager in Telegram if configured
+    notifyManagerTelegramEscalation({
+      botToken: settings.tgNotifyBotToken,
+      chatId: settings.tgNotifyChatId,
+      escalationId: escalation.id,
+      contactName: freshConv.contact.name,
+      contactPhone: freshConv.contact.phone,
+      channel: freshConv.channel,
+      clientMessage: combinedIncomingText,
+      questionForManager: parsed.questionForManager,
+      aiMemory: freshConv.contact.aiMemory,
+    }).catch((err) => console.error('[ai] TG notify error:', err));
+  }
+
+  await sendAiBubblesWithTyping(
+    workspaceId,
+    conversationId,
+    replyText,
+    settings.splitLongReplies && !parsed.isEscalation,
+    { checkAiEnabled: true }
+  );
 }
 
 export async function resolveEscalationWithAi(
@@ -460,6 +648,7 @@ export async function resolveEscalationWithAi(
   escalationId: string,
   managerAnswer: string
 ) {
+  const settings = await getOrCreateAiSettings(workspaceId);
   const escalation = await prisma.aiEscalation.findFirst({
     where: { id: escalationId, workspaceId },
     include: {
@@ -500,36 +689,23 @@ export async function resolveEscalationWithAi(
 
   emitToWorkspace(workspaceId, 'escalation:updated', updated);
 
-  // Send reply with realistic typing duration in background
-  const conv = escalation.conversation;
-  const typingSec = Math.round(Math.max(2, Math.min(25, replyText.length / 5.5 + 1.5)));
-  (async () => {
-    try {
-      await sendWorkerCommand(conv.channel, {
-        type: 'chat.typing',
-        accountId: conv.accountId,
-        workspaceId,
-        payload: {
-          phone: conv.contact.phone,
-          waJid: conv.contact.waJid,
-          tgUserId: conv.contact.tgUserId,
-          maxUserId: conv.contact.maxUserId,
-          durationSec: typingSec,
-        },
-      });
-      await new Promise((resolve) => setTimeout(resolve, typingSec * 1000));
-      await sendAiMessage(workspaceId, conv, replyText);
-    } catch (err) {
-      console.error('[ai] Failed to deliver escalation follow-up:', err);
-    }
-  })();
+  // Deliver reply in natural bubbles with typing indicator in background
+  sendAiBubblesWithTyping(
+    workspaceId,
+    escalation.conversationId,
+    replyText,
+    settings.splitLongReplies,
+    { checkAiEnabled: false }
+  ).catch((err) => console.error('[ai] Failed to deliver escalation follow-up:', err));
 
   return updated;
 }
 
 export async function extractClientMemory(workspaceId: string, conversationId: string) {
   const settings = await prisma.aiSettings.findUnique({ where: { workspaceId } });
-  if (!settings || !settings.memoryEnabled || !settings.apiKey?.trim()) return;
+  if (!settings || (!settings.memoryEnabled && !settings.autoTagsEnabled) || !settings.apiKey?.trim()) {
+    return;
+  }
 
   const conversation = await prisma.conversation.findFirst({
     where: { id: conversationId, workspaceId },
@@ -540,16 +716,18 @@ export async function extractClientMemory(workspaceId: string, conversationId: s
   const recent = await prisma.message.findMany({
     where: { conversationId: conversation.id },
     orderBy: { createdAt: 'desc' },
-    take: 6,
+    take: 8,
   });
   recent.reverse();
   if (recent.length === 0) return;
 
   const dialogText = recent
-    .map((m) => `${m.direction === MessageDirection.INCOMING ? 'Клиент' : 'Менеджер'}: ${m.body}`)
+    .map((m) => `${m.direction === MessageDirection.INCOMING ? 'Клиент' : 'Менеджер'}: ${m.body || '[Медиа]'}`)
     .join('\n');
 
   const existingMemory = conversation.contact.aiMemory || [];
+  const existingTags = conversation.contact.tags || [];
+  const allowedAutoTags = settings.autoTagsEnabled ? settings.autoTagsList || [] : [];
 
   const { content } = await callLlm(
     {
@@ -563,12 +741,19 @@ export async function extractClientMemory(workspaceId: string, conversationId: s
       {
         role: 'system',
         content:
-          `Ты модуль памяти CRM. Извлекай и обновляй только реальные факты о клиенте из переписки.\n` +
-          `Что нужно запоминать: ${settings.memoryInstructions}\n` +
-          `Текущая память о клиенте: ${JSON.stringify(existingMemory)}\n` +
-          `Верни ТОЛЬКО валидный JSON без пояснений и markdown-обёрток в формате:\n` +
-          `{"name": "Имя клиента или null", "facts": ["краткий факт 1", "краткий факт 2"]}\n` +
-          `Правила: сохраняй старые актуальные факты, обновляй изменившиеся, не добавляй воду и домыслы, максимум 15 коротких фактов.`,
+          `Ты модуль умной памяти и квалификации CRM. Извлекай, ОБНОВЛЯЙ (без дублей!) реальные факты о клиенте и определяй подходящие теги.\n` +
+          (settings.memoryEnabled
+            ? `Что нужно запоминать: ${settings.memoryInstructions}\nТекущая память о клиенте: ${JSON.stringify(existingMemory)}\n`
+            : '') +
+          (allowedAutoTags.length > 0
+            ? `Доступные авто-теги стадии/интереса: ${JSON.stringify(allowedAutoTags)}\nТекущие теги клиента: ${JSON.stringify(existingTags)}\n`
+            : '') +
+          `Верни ТОЛЬКО валидный JSON без пояснений и markdown-обёрток:\n` +
+          `{"name": "Имя клиента или null", "facts": ["Факт 1", "Факт 2"], "tags": ["тег1"]}\n` +
+          `Правила:\n` +
+          `1. Если факт изменился (например, клиент назвал другую машину, бюджет или время) — ЗАМЕНИ старый факт на новый, НЕ дублируй.\n` +
+          `2. Удали устаревшие/опровергнутые факты. Максимум 15 коротких фактов. Никаких домыслов.\n` +
+          `3. В "tags" выбирай ТОЛЬКО теги из списка доступных авто-тегов (0–3 самых точных текущих тега). Если ни один не подходит — верни [].`,
       },
       { role: 'user', content: dialogText },
     ]
@@ -577,13 +762,37 @@ export async function extractClientMemory(workspaceId: string, conversationId: s
   const jsonMatch = content.match(/\{[\s\S]*\}/);
   if (!jsonMatch) return;
 
-  const parsed = JSON.parse(jsonMatch[0]) as { name?: string | null; facts?: unknown };
-  const nextFacts = Array.isArray(parsed.facts)
-    ? parsed.facts
-        .filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
-        .map((f) => f.trim())
-        .slice(0, 15)
-    : existingMemory;
+  const parsed = JSON.parse(jsonMatch[0]) as {
+    name?: string | null;
+    facts?: unknown;
+    tags?: unknown;
+  };
+
+  const nextFacts =
+    settings.memoryEnabled && Array.isArray(parsed.facts)
+      ? Array.from(
+          new Set(
+            parsed.facts
+              .filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+              .map((f) => f.trim())
+          )
+        ).slice(0, 15)
+      : existingMemory;
+
+  // Merge AI auto-tags while preserving custom manual tags not in autoTagsList
+  let nextTags = existingTags;
+  if (allowedAutoTags.length > 0 && Array.isArray(parsed.tags)) {
+    const allowedLower = new Set(allowedAutoTags.map((t) => t.toLowerCase()));
+    const manualTags = existingTags.filter((t) => !allowedLower.has(t.toLowerCase()));
+    const aiSelected = parsed.tags
+      .filter((t): t is string => typeof t === 'string' && allowedLower.has(t.trim().toLowerCase()))
+      .map((t) => {
+        const canonical = allowedAutoTags.find((a) => a.toLowerCase() === t.trim().toLowerCase());
+        return canonical || t.trim();
+      })
+      .slice(0, 3);
+    nextTags = Array.from(new Set([...manualTags, ...aiSelected]));
+  }
 
   const extractedName =
     typeof parsed.name === 'string' && parsed.name.trim().length > 1 ? parsed.name.trim() : null;
@@ -591,7 +800,8 @@ export async function extractClientMemory(workspaceId: string, conversationId: s
   const updatedContact = await prisma.contact.update({
     where: { id: conversation.contact.id },
     data: {
-      aiMemory: nextFacts,
+      ...(settings.memoryEnabled ? { aiMemory: nextFacts } : {}),
+      ...(allowedAutoTags.length > 0 ? { tags: nextTags } : {}),
       ...(!conversation.contact.name && extractedName ? { name: extractedName } : {}),
     },
   });
@@ -609,6 +819,7 @@ async function sendAiMessage(
   },
   body: string
 ) {
+  const now = new Date();
   const message = await prisma.message.create({
     data: {
       conversationId: conversation.id,
@@ -623,7 +834,8 @@ async function sendAiMessage(
     where: { id: conversation.id },
     data: {
       lastMessage: body.slice(0, 200),
-      lastMessageAt: new Date(),
+      lastMessageAt: now,
+      lastOutgoingAt: now,
     },
     include: {
       contact: true,
@@ -646,4 +858,92 @@ async function sendAiMessage(
       body,
     },
   });
+}
+
+export function startAiFollowUpWorker() {
+  let running = false;
+
+  const tick = async () => {
+    if (running) return;
+    running = true;
+    try {
+      const enabledWorkspaces = await prisma.aiSettings.findMany({
+        where: {
+          autoReplyEnabled: true,
+          followUpEnabled: true,
+          apiKey: { not: null },
+        },
+      });
+
+      const nowMs = Date.now();
+      for (const settings of enabledWorkspaces) {
+        if (!settings.apiKey?.trim()) continue;
+        const delayMs = Math.max(5, settings.followUpDelayMinutes || 180) * 60_000;
+        const maxCount = Math.max(1, Math.min(5, settings.followUpMaxCount || 2));
+        const cutoff = new Date(nowMs - delayMs);
+
+        const candidates = await prisma.conversation.findMany({
+          where: {
+            workspaceId: settings.workspaceId,
+            aiEnabled: { not: false },
+            channel: { in: settings.autoReplyChannels },
+            followUpCount: { lt: maxCount },
+            lastOutgoingAt: { not: null, lte: cutoff },
+          },
+          include: {
+            contact: true,
+            account: true,
+            escalations: { where: { status: 'PENDING' }, select: { id: true } },
+          },
+          take: 10,
+        });
+
+        for (const conv of candidates) {
+          // Skip if client already replied after our last outgoing message
+          if (conv.lastIncomingAt && conv.lastOutgoingAt && conv.lastIncomingAt >= conv.lastOutgoingAt) {
+            continue;
+          }
+          // Skip if waiting on manager escalation or client currently typing
+          if (conv.escalations.length > 0 || pendingDebounces.has(conv.id)) {
+            continue;
+          }
+          // Skip if account is not connected
+          if (conv.account.status !== 'CONNECTED') {
+            continue;
+          }
+
+          try {
+            // Increment first to prevent duplicate sends across ticks
+            await prisma.conversation.update({
+              where: { id: conv.id },
+              data: { followUpCount: { increment: 1 }, lastOutgoingAt: new Date() },
+            });
+
+            const followUpText = await generateConversationReply(settings.workspaceId, conv.id, {
+              allowEscalation: false,
+              followUpPrompt: settings.followUpPrompt,
+            });
+            if (!followUpText) continue;
+
+            await sendAiBubblesWithTyping(
+              settings.workspaceId,
+              conv.id,
+              followUpText,
+              settings.splitLongReplies,
+              { checkAiEnabled: true }
+            );
+          } catch (err) {
+            console.error(`[ai] Follow-up failed for conversation ${conv.id}:`, err);
+          }
+        }
+      }
+    } finally {
+      running = false;
+    }
+  };
+
+  setInterval(() => {
+    tick().catch((err) => console.error('[ai] Follow-up tick error:', err));
+  }, 60_000);
+  console.log('[ai] Auto follow-up worker started');
 }

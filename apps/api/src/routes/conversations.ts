@@ -6,6 +6,7 @@ import { requireAuth } from '../lib/auth';
 import { normalizePhone } from '../lib/phone';
 import { saveBase64Media } from '../lib/uploads';
 import { emitToWorkspace, sendWorkerCommand } from '../lib/worker-bridge';
+import { cancelPendingAiReply } from '../lib/ai';
 
 const sendMessageSchema = z.object({
   body: z.string().max(4000).optional().default(''),
@@ -239,12 +240,17 @@ export async function conversationRoutes(app: FastifyInstance) {
     // Pause AI auto-reply for this chat if human operator stepped in
     const aiSettings = await prisma.aiSettings.findUnique({ where: { workspaceId } });
     const shouldPauseAi = Boolean(aiSettings?.pauseOnHumanReply);
+    if (shouldPauseAi) {
+      cancelPendingAiReply(conversation.id);
+    }
 
+    const now = new Date();
     const updatedConversation = await prisma.conversation.update({
       where: { id: conversation.id },
       data: {
         lastMessage: preview.slice(0, 200),
-        lastMessageAt: new Date(),
+        lastMessageAt: now,
+        lastOutgoingAt: now,
         unreadCount: 0,
         ...(shouldPauseAi ? { aiEnabled: false } : {}),
       },

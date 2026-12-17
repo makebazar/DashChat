@@ -110,8 +110,19 @@ model AiSettings {
   escalationEnabled      Boolean       @default(true)
   escalationTopics       String        @default("свободное время записи, индивидуальная скидка, нестандартные работы или то, чего нет в базе знаний")
   escalationClientPhrase String        @default("Секунду, уточню информацию и сразу вернусь к вам!")
+  tgNotifyBotToken       String?
+  tgNotifyChatId         String?
   memoryEnabled          Boolean       @default(true)
   memoryInstructions     String        @default("Запоминай: имя клиента, марку и модель авто (или товар), интересующую услугу, желаемую дату/время записи, бюджет, город и любые важные договорённости.")
+  autoTagsEnabled        Boolean       @default(true)
+  autoTagsList           String[]      @default(["горячий", "ждёт расчёт", "записан", "дорого", "отказ", "повторный"])
+  debounceSec            Int           @default(5)
+  splitLongReplies       Boolean       @default(true)
+  visionEnabled          Boolean       @default(true)
+  followUpEnabled        Boolean       @default(false)
+  followUpDelayMinutes   Int           @default(180)
+  followUpMaxCount       Int           @default(2)
+  followUpPrompt         String        @default("Клиент перестал отвечать. Напиши короткое, мягкое и ненавязчивое напоминание с учётом контекста переписки и памяти о клиенте. Не извиняйся и не будь навязчивым.")
   copilotEnabled         Boolean       @default(true)
   campaignRewritePrompt  String        @default("Перефразируй сообщение естественно и дружелюбно, сохранив смысл, цифры и ссылки. Не добавляй лишней воды. Верни только готовый текст сообщения.")
   createdAt              DateTime      @default(now())
@@ -129,6 +140,7 @@ model AiEscalation {
   questionForManager String
   managerAnswer      String?
   aiFinalReply       String?
+  tgMessageId        String?
   createdAt          DateTime  @default(now())
   answeredAt         DateTime?
 
@@ -264,11 +276,14 @@ model Conversation {
   status        ConversationStatus @default(OPEN)
   aiEnabled     Boolean?
   assignedToId  String?
-  unreadCount   Int                @default(0)
-  lastMessage   String?
-  lastMessageAt DateTime           @default(now())
-  createdAt     DateTime           @default(now())
-  updatedAt     DateTime           @updatedAt
+  unreadCount    Int                @default(0)
+  lastMessage    String?
+  lastMessageAt  DateTime           @default(now())
+  lastIncomingAt DateTime?
+  lastOutgoingAt DateTime?
+  followUpCount  Int                @default(0)
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
 
   workspace  Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   contact    Contact        @relation(fields: [contactId], references: [id], onDelete: Cascade)

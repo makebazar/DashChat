@@ -51,8 +51,20 @@ interface AiSettings {
   escalationEnabled: boolean;
   escalationTopics: string;
   escalationClientPhrase: string;
+  tgNotifyBotToken?: string | null;
+  hasTgNotifyBotToken?: boolean;
+  tgNotifyChatId?: string | null;
   memoryEnabled: boolean;
   memoryInstructions: string;
+  autoTagsEnabled: boolean;
+  autoTagsList: string[];
+  debounceSec: number;
+  splitLongReplies: boolean;
+  visionEnabled: boolean;
+  followUpEnabled: boolean;
+  followUpDelayMinutes: number;
+  followUpMaxCount: number;
+  followUpPrompt: string;
   copilotEnabled: boolean;
   campaignRewritePrompt: string;
 }
@@ -105,6 +117,9 @@ export default function AiSettingsPage() {
   } | null>(null);
 
   const [keywordsText, setKeywordsText] = useState('');
+  const [autoTagsText, setAutoTagsText] = useState('');
+  const [tgTesting, setTgTesting] = useState(false);
+  const [tgTestResult, setTgTestResult] = useState<{ ok: boolean; error?: string } | null>(null);
 
   // Sandbox state
   const [sandboxMsgs, setSandboxMsgs] = useState<Array<{ role: 'user' | 'assistant'; content: string }>>([]);
@@ -119,6 +134,7 @@ export default function AiSettingsPage() {
         examplePairs: Array.isArray(s.examplePairs) ? s.examplePairs : [],
       });
       setKeywordsText((s.handoffKeywords || []).join(', '));
+      setAutoTagsText((s.autoTagsList || []).join(', '));
     });
   }, []);
 
@@ -169,6 +185,10 @@ export default function AiSettingsPage() {
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean),
+        autoTagsList: autoTagsText
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
       };
       const updated = await apiFetch<AiSettings>('/api/ai/settings', {
         method: 'PUT',
@@ -178,12 +198,32 @@ export default function AiSettingsPage() {
         ...updated,
         examplePairs: Array.isArray(updated.examplePairs) ? updated.examplePairs : [],
       });
+      setAutoTagsText((updated.autoTagsList || []).join(', '));
       setSavedNotice('Настройки AI сохранены!');
       setTimeout(() => setSavedNotice(''), 3000);
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Ошибка сохранения');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleTestTgNotify = async () => {
+    setTgTesting(true);
+    setTgTestResult(null);
+    try {
+      const res = await apiFetch<{ ok: boolean; error?: string }>('/api/ai/test-tg-notify', {
+        method: 'POST',
+        body: JSON.stringify({
+          tgNotifyBotToken: settings.tgNotifyBotToken || '',
+          tgNotifyChatId: settings.tgNotifyChatId || '',
+        }),
+      });
+      setTgTestResult(res);
+    } catch (err) {
+      setTgTestResult({ ok: false, error: err instanceof Error ? err.message : 'Ошибка теста' });
+    } finally {
+      setTgTesting(false);
     }
   };
 
@@ -615,9 +655,21 @@ export default function AiSettingsPage() {
                 })}
               </div>
 
-              <div className="grid gap-4 md:grid-cols-3">
+              <div className="grid gap-4 md:grid-cols-4">
                 <div>
-                  <label className="mb-1 block text-xs text-slate-400">Мин. задержка ответа (сек)</label>
+                  <label className="mb-1 block text-xs text-slate-400">Склейка сообщений (сек)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={30}
+                    value={settings.debounceSec}
+                    onChange={(e) => update('debounceSec', Number(e.target.value))}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-white"
+                  />
+                  <div className="mt-0.5 text-[10px] text-slate-500">Ждать, пока клиент допишет</div>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">Мин. задержка (сек)</label>
                   <input
                     type="number"
                     min={1}
@@ -628,7 +680,7 @@ export default function AiSettingsPage() {
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs text-slate-400">Макс. задержка ответа (сек)</label>
+                  <label className="mb-1 block text-xs text-slate-400">Макс. задержка (сек)</label>
                   <input
                     type="number"
                     min={1}
@@ -639,7 +691,7 @@ export default function AiSettingsPage() {
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs text-slate-400">Память контекста (до 200 сообщений)</label>
+                  <label className="mb-1 block text-xs text-slate-400">Контекст (до 200 сообщ.)</label>
                   <input
                     type="number"
                     min={2}
@@ -651,15 +703,35 @@ export default function AiSettingsPage() {
                 </div>
               </div>
 
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={settings.pauseOnHumanReply}
-                  onChange={(e) => update('pauseOnHumanReply', e.target.checked)}
-                  className="rounded border-slate-600 bg-slate-950"
-                />
-                Автоматически ставить AI на паузу в чате, как только ответил живой менеджер (перехват оператором)
-              </label>
+              <div className="space-y-2">
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={settings.splitLongReplies}
+                    onChange={(e) => update('splitLongReplies', e.target.checked)}
+                    className="rounded border-slate-600 bg-slate-950"
+                  />
+                  Разбивать длинные ответы на 2–3 живых сообщения (с индикатором «печатает…» между ними)
+                </label>
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={settings.visionEnabled}
+                    onChange={(e) => update('visionEnabled', e.target.checked)}
+                    className="rounded border-slate-600 bg-slate-950"
+                  />
+                  Распознавать входящие фото от клиентов (Vision — модель видит картинки в чате)
+                </label>
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={settings.pauseOnHumanReply}
+                    onChange={(e) => update('pauseOnHumanReply', e.target.checked)}
+                    className="rounded border-slate-600 bg-slate-950"
+                  />
+                  Автоматически ставить AI на паузу в чате, как только ответил живой менеджер (перехват оператором)
+                </label>
+              </div>
 
               <div className="grid gap-4 md:grid-cols-2">
                 <div>
@@ -684,16 +756,16 @@ export default function AiSettingsPage() {
               </div>
             </div>
 
-            {/* Human-in-the-Loop Escalations */}
+            {/* Human-in-the-Loop Escalations + Telegram Manager Bot */}
             <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <div>
                   <div className="text-sm font-medium text-amber-200">
-                    Уточнения у менеджера («Уточню и вернусь»)
+                    Уточнения у менеджера («Уточню и вернусь») + Telegram-бот
                   </div>
                   <div className="text-xs text-slate-400">
                     Если клиент спрашивает свободное время записи или то, чего нет в базе — AI присылает вопрос во
-                    вкладку «Уточнения AI», а после вашего ответа сама возвращается к клиенту.
+                    вкладку «Уточнения AI» и в ваш Telegram, а после ответа (Reply) сама возвращается к клиенту.
                   </div>
                 </div>
                 <input
@@ -705,43 +777,80 @@ export default function AiSettingsPage() {
               </div>
 
               {settings.escalationEnabled && (
-                <div className="grid gap-3 md:grid-cols-2">
-                  <div>
-                    <label className="mb-1 block text-xs text-slate-400">
-                      По каким темам AI должна уточнять у менеджера
-                    </label>
-                    <input
-                      value={settings.escalationTopics}
-                      onChange={(e) => update('escalationTopics', e.target.value)}
-                      placeholder="свободное время записи, индивидуальная скидка, наличие..."
-                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
-                    />
+                <div className="space-y-3">
+                  <div className="grid gap-3 md:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs text-slate-400">
+                        По каким темам AI должна уточнять у менеджера
+                      </label>
+                      <input
+                        value={settings.escalationTopics}
+                        onChange={(e) => update('escalationTopics', e.target.value)}
+                        placeholder="свободное время записи, индивидуальная скидка, наличие..."
+                        className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-slate-400">
+                        Что AI пишет клиенту, пока ждёт ваш ответ
+                      </label>
+                      <input
+                        value={settings.escalationClientPhrase}
+                        onChange={(e) => update('escalationClientPhrase', e.target.value)}
+                        placeholder="Секунду, уточню у мастера и сразу вернусь к вам!"
+                        className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label className="mb-1 block text-xs text-slate-400">
-                      Что AI пишет клиенту, пока ждёт ваш ответ
-                    </label>
-                    <input
-                      value={settings.escalationClientPhrase}
-                      onChange={(e) => update('escalationClientPhrase', e.target.value)}
-                      placeholder="Секунду, уточню у мастера и сразу вернусь к вам!"
-                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
-                    />
+
+                  <div className="rounded-lg border border-amber-500/20 bg-slate-950/60 p-3 space-y-2">
+                    <div className="text-xs font-medium text-amber-100">
+                      Уведомления и ответы прямо в Telegram (опционально)
+                    </div>
+                    <div className="grid gap-2 md:grid-cols-[1fr_180px_auto]">
+                      <input
+                        type="password"
+                        value={settings.tgNotifyBotToken || ''}
+                        onChange={(e) => update('tgNotifyBotToken', e.target.value)}
+                        placeholder="Токен бота от @BotFather (123456:ABC...)"
+                        className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white"
+                      />
+                      <input
+                        value={settings.tgNotifyChatId || ''}
+                        onChange={(e) => update('tgNotifyChatId', e.target.value)}
+                        placeholder="Chat ID менеджера/группы"
+                        className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleTestTgNotify}
+                        disabled={tgTesting}
+                        className="rounded-lg bg-amber-600/80 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                      >
+                        {tgTesting ? 'Отправка...' : 'Тест в TG'}
+                      </button>
+                    </div>
+                    {tgTestResult && (
+                      <div className={`text-[11px] ${tgTestResult.ok ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        {tgTestResult.ok
+                          ? '✅ Тестовое сообщение отправлено в Telegram!'
+                          : `❌ ${tgTestResult.error}`}
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
             </div>
 
-            {/* Client Memory (Auto-CRM) */}
+            {/* Client Memory & Auto-Tags (Auto-CRM) */}
             <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <div>
                   <div className="text-sm font-medium text-emerald-200">
-                    Память о клиенте (авто-заполнение CRM)
+                    Память о клиенте и Авто-теги (авто-CRM)
                   </div>
                   <div className="text-xs text-slate-400">
-                    AI сама запоминает важные факты из переписки, сохраняет их в карточке клиента и помнит в будущих
-                    диалогах (даже в других мессенджерах).
+                    AI сама запоминает и обновляет факты без дублей, а также автоматически вешает теги стадии лида.
                   </div>
                 </div>
                 <input
@@ -764,6 +873,94 @@ export default function AiSettingsPage() {
                     placeholder="Запоминай: имя клиента, марку и модель авто, интересующую услугу, желаемую дату/время записи, бюджет и договорённости."
                     className="w-full rounded-xl border border-slate-700 bg-slate-950 p-2.5 text-xs text-white outline-none focus:border-emerald-500"
                   />
+                </div>
+              )}
+
+              <div className="border-t border-emerald-500/20 pt-3 space-y-2">
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-emerald-200">
+                  <input
+                    type="checkbox"
+                    checked={settings.autoTagsEnabled}
+                    onChange={(e) => update('autoTagsEnabled', e.target.checked)}
+                    className="rounded border-slate-600 bg-slate-950 accent-emerald-500"
+                  />
+                  Автоматически вешать теги на клиента по ходу диалога
+                </label>
+                {settings.autoTagsEnabled && (
+                  <input
+                    value={autoTagsText}
+                    onChange={(e) => setAutoTagsText(e.target.value)}
+                    placeholder="горячий, ждёт расчёт, записан, дорого, отказ, повторный"
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                  />
+                )}
+              </div>
+            </div>
+
+            {/* Auto Follow-Up */}
+            <div className="rounded-xl border border-sky-500/30 bg-sky-500/5 p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-sm font-medium text-sky-200">
+                    Автодожим «молчунов» (Follow-up)
+                  </div>
+                  <div className="text-xs text-slate-400">
+                    Если клиент перестал отвечать после сообщения AI, ассистент сам мягко напомнит о себе с учётом
+                    памяти и истории чата.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.followUpEnabled}
+                  onChange={(e) => update('followUpEnabled', e.target.checked)}
+                  className="h-4 w-4 accent-sky-500"
+                />
+              </div>
+
+              {settings.followUpEnabled && (
+                <div className="space-y-3">
+                  <div className="grid gap-3 md:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs text-slate-400">
+                        Через сколько минут тишины напомнить (мин)
+                      </label>
+                      <input
+                        type="number"
+                        min={5}
+                        max={10080}
+                        value={settings.followUpDelayMinutes}
+                        onChange={(e) => update('followUpDelayMinutes', Number(e.target.value))}
+                        className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                      />
+                      <div className="mt-0.5 text-[10px] text-slate-500">
+                        Например: 180 = 3 часа, 1440 = 24 часа
+                      </div>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-slate-400">
+                        Максимум напоминаний подряд (1–5)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={5}
+                        value={settings.followUpMaxCount}
+                        onChange={(e) => update('followUpMaxCount', Number(e.target.value))}
+                        className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-slate-400">
+                      Инструкция для AI при автодожиме
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={settings.followUpPrompt}
+                      onChange={(e) => update('followUpPrompt', e.target.value)}
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 p-2.5 text-xs text-white outline-none focus:border-sky-500"
+                    />
+                  </div>
                 </div>
               )}
             </div>

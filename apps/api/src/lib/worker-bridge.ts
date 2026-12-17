@@ -215,11 +215,15 @@ async function handleWorkerEvent(evt: WorkerEvent) {
           unreadCount: 1,
           lastMessage: previewText.slice(0, 200),
           lastMessageAt: new Date(),
+          lastIncomingAt: new Date(),
+          followUpCount: 0,
         },
         update: {
           unreadCount: { increment: 1 },
           lastMessage: previewText.slice(0, 200),
           lastMessageAt: new Date(),
+          lastIncomingAt: new Date(),
+          followUpCount: 0,
           status: 'OPEN',
         },
         include: {

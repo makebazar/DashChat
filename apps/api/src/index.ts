@@ -7,6 +7,8 @@ import { verifyToken } from './lib/auth';
 import { getUploadFilePath } from './lib/uploads';
 import { setSocketServer, startWorkerBridge } from './lib/worker-bridge';
 import { startCampaignWorker } from './lib/campaign-queue';
+import { resolveEscalationWithAi, startAiFollowUpWorker } from './lib/ai';
+import { startTelegramManagerBotPoller } from './lib/tg-manager-bot';
 import { authRoutes } from './routes/auth';
 import { accountRoutes } from './routes/accounts';
 import { contactRoutes } from './routes/contacts';
@@ -103,6 +105,8 @@ async function main() {
   setSocketServer(io);
   await startWorkerBridge();
   startCampaignWorker();
+  startAiFollowUpWorker();
+  startTelegramManagerBotPoller(resolveEscalationWithAi);
 
   await app.listen({ port: PORT, host: '0.0.0.0' });
   console.log(`[api] OmniReach Core API listening on :${PORT}`);
