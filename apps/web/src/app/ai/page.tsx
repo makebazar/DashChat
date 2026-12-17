@@ -57,11 +57,11 @@ const PROVIDER_PRESETS: Record<string, { label: string; baseUrl: string; models:
     label: 'Polza.AI (рекомендуется)',
     baseUrl: 'https://polza.ai/api/v1',
     models: [
+      'deepseek/deepseek-v4.1-flash-1214',
       'openai/gpt-4o-mini',
       'openai/gpt-4o',
       'anthropic/claude-3.5-sonnet',
       'deepseek/deepseek-chat',
-      'google/gemini-2.5-flash',
     ],
   },
   OPENROUTER: {
@@ -338,11 +338,11 @@ export default function AiSettingsPage() {
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">Макс. токенов в ответе</label>
+                <label className="mb-1 block text-xs text-slate-400">Макс. токенов в ответе (до 131 072)</label>
                 <input
                   type="number"
                   min={50}
-                  max={4096}
+                  max={131072}
                   value={settings.maxTokens}
                   onChange={(e) => update('maxTokens', Number(e.target.value))}
                   className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-sm text-white"
@@ -634,11 +634,11 @@ export default function AiSettingsPage() {
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs text-slate-400">Память контекста (сообщений)</label>
+                  <label className="mb-1 block text-xs text-slate-400">Память контекста (до 200 сообщений)</label>
                   <input
                     type="number"
                     min={2}
-                    max={40}
+                    max={200}
                     value={settings.historyLimit}
                     onChange={(e) => update('historyLimit', Number(e.target.value))}
                     className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-white"

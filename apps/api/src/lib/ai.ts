@@ -193,7 +193,7 @@ export async function generateConversationReply(
     throw new Error('Диалог не найден');
   }
 
-  const limit = Math.max(2, Math.min(40, settings.historyLimit || 12));
+  const limit = Math.max(2, Math.min(200, settings.historyLimit || 12));
   const recentMessages = await prisma.message.findMany({
     where: { conversationId: conversation.id },
     orderBy: { createdAt: 'desc' },

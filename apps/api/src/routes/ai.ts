@@ -24,9 +24,9 @@ const updateAiSettingsSchema = z.object({
   tone: z.string().max(32).optional(),
   replyLength: z.string().max(32).optional(),
   useEmoji: z.boolean().optional(),
-  systemPrompt: z.string().max(12000).optional(),
-  knowledgeBase: z.string().max(50000).optional(),
-  forbiddenTopics: z.string().max(6000).optional(),
+  systemPrompt: z.string().max(50000).optional(),
+  knowledgeBase: z.string().max(500000).optional(),
+  forbiddenTopics: z.string().max(20000).optional(),
   examplePairs: z
     .array(
       z.object({
@@ -34,7 +34,7 @@ const updateAiSettingsSchema = z.object({
         assistant: z.string(),
       })
     )
-    .max(30)
+    .max(50)
     .optional(),
   autoReplyEnabled: z.boolean().optional(),
   autoReplyChannels: z.array(z.nativeEnum(ChannelType)).optional(),
@@ -45,7 +45,7 @@ const updateAiSettingsSchema = z.object({
   handoffKeywords: z.array(z.string()).max(100).optional(),
   handoffPhrase: z.string().max(1000).optional(),
   copilotEnabled: z.boolean().optional(),
-  campaignRewritePrompt: z.string().max(4000).optional(),
+  campaignRewritePrompt: z.string().max(8000).optional(),
 });
 
 function clamp(val: number, min: number, max: number): number {
@@ -107,7 +107,7 @@ export async function aiRoutes(app: FastifyInstance) {
         ...(nextApiKey !== undefined ? { apiKey: nextApiKey } : {}),
         ...(data.model !== undefined && data.model.trim() ? { model: data.model.trim() } : {}),
         ...(data.temperature !== undefined ? { temperature: clamp(data.temperature, 0, 2) } : {}),
-        ...(data.maxTokens !== undefined ? { maxTokens: Math.round(clamp(data.maxTokens, 50, 4096)) } : {}),
+        ...(data.maxTokens !== undefined ? { maxTokens: Math.round(clamp(data.maxTokens, 50, 131072)) } : {}),
         ...(data.assistantName !== undefined && data.assistantName.trim()
           ? { assistantName: data.assistantName.trim() }
           : {}),
@@ -124,7 +124,7 @@ export async function aiRoutes(app: FastifyInstance) {
         ...(data.autoReplyChannels !== undefined ? { autoReplyChannels: data.autoReplyChannels } : {}),
         replyDelayMinSec: nextMinDelay,
         replyDelayMaxSec: nextMaxDelay,
-        ...(data.historyLimit !== undefined ? { historyLimit: Math.round(clamp(data.historyLimit, 2, 40)) } : {}),
+        ...(data.historyLimit !== undefined ? { historyLimit: Math.round(clamp(data.historyLimit, 2, 200)) } : {}),
         ...(data.pauseOnHumanReply !== undefined ? { pauseOnHumanReply: data.pauseOnHumanReply } : {}),
         ...(data.handoffKeywords !== undefined
           ? { handoffKeywords: data.handoffKeywords.map((s) => s.trim()).filter(Boolean) }
