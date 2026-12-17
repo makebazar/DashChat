@@ -2,11 +2,12 @@ import asyncio
 import base64
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional
 
 import redis.asyncio as aioredis
-from pymax import ExtraConfig, Message, Photo, QrAuthFlow, WebClient
+from pymax import ExtraConfig, File, Message, Photo, QrAuthFlow, WebClient
 
 
 def patch_pymax_models():
@@ -356,7 +357,22 @@ class MaxManager:
                 raise ValueError("Не удалось получить ID текущего аккаунта MAX")
 
             chat_id = state.client.get_chat_id(my_id, target_user_id)
-            sent = await state.client.send_message(chat_id=chat_id, text=body)
+            media_b64 = payload.get("mediaBase64")
+            media_name = payload.get("mediaName") or "file"
+            media_mime = payload.get("mediaMime") or ""
+            if media_b64:
+                raw_b64 = media_b64.split(",", 1)[-1]
+                raw_bytes = base64.b64decode(raw_b64)
+                att = (
+                    Photo(raw=raw_bytes, name=media_name)
+                    if media_mime.startswith("image/")
+                    else File(raw=raw_bytes, name=media_name)
+                )
+                sent = await state.client.send_message(
+                    chat_id=chat_id, text=body or None, attachments=[att]
+                )
+            else:
+                sent = await state.client.send_message(chat_id=chat_id, text=body)
             await self.publish(
                 "message.ack",
                 account_id,
@@ -481,6 +497,79 @@ class MaxManager:
             )
 
 
+    async def sync_chats(self, cmd: dict):
+        account_id = cmd["accountId"]
+        workspace_id = cmd["workspaceId"]
+        limit = int((cmd.get("payload") or {}).get("limit", 25))
+        state = self.sessions.get(account_id)
+        if not state or not state.client.is_connected:
+            return
+
+        chats_out = []
+        try:
+            chat_list = list(getattr(state.client, "chats", []) or [])
+            if not chat_list:
+                chat_list = await state.client.fetch_chats()
+
+            my_id = state.my_id
+            for ch in chat_list[:limit]:
+                cid = getattr(ch, "id", None)
+                if cid is None or cid < 0:
+                    continue
+                last_msg = getattr(ch, "last_message", None)
+                if not last_msg:
+                    continue
+                sender_id = getattr(last_msg, "sender", None)
+                peer_id = None
+                participants = getattr(ch, "participants", None) or {}
+                if isinstance(participants, dict):
+                    for pid in participants.keys():
+                        try:
+                            pid_int = int(pid)
+                            if my_id is None or pid_int != my_id:
+                                peer_id = pid_int
+                                break
+                        except Exception:
+                            pass
+                if peer_id is None and sender_id and (my_id is None or sender_id != my_id):
+                    peer_id = sender_id
+                if peer_id is None:
+                    continue
+
+                phone = f"max:{peer_id}"
+                name = ""
+                try:
+                    user = await state.client.get_user(peer_id)
+                    if user:
+                        u_phone = normalize_max_phone(getattr(user, "phone", None))
+                        if u_phone:
+                            phone = u_phone
+                        name = extract_user_name(user)
+                except Exception:
+                    pass
+
+                text = (getattr(last_msg, "text", None) or "").strip()
+                ts_ms = getattr(last_msg, "time", None)
+                dt_iso = None
+                if isinstance(ts_ms, (int, float)) and ts_ms > 0:
+                    dt_iso = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).isoformat()
+                direction = "OUTGOING" if (my_id is not None and sender_id == my_id) else "INCOMING"
+
+                chats_out.append(
+                    {
+                        "phone": phone,
+                        "senderName": name or phone,
+                        "senderExternalId": str(peer_id),
+                        "lastMessage": text or "[Медиа]",
+                        "lastMessageAt": dt_iso,
+                        "direction": direction,
+                    }
+                )
+            await self.publish("chats.synced", account_id, workspace_id, {"chats": chats_out})
+        except Exception as exc:
+            print(f"[max-worker] sync_chats error: {exc}")
+
+
 async def main():
     rdb = aioredis.from_url(REDIS_URL, decode_responses=True)
     manager = MaxManager(rdb)
@@ -520,6 +609,8 @@ async def main():
                 asyncio.create_task(manager.get_profile(cmd))
             elif cmd_type == "profile.update":
                 asyncio.create_task(manager.update_profile(cmd))
+            elif cmd_type == "chats.sync":
+                asyncio.create_task(manager.sync_chats(cmd))
         except Exception as exc:
             print(f"[max-worker] Command handling error: {exc}")
 

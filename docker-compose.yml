@@ -43,6 +43,9 @@ services:
       REDIS_URL: redis://redis:6379
       JWT_SECRET: ${JWT_SECRET:-change-this-super-secret-jwt-key-in-production}
       CORS_ORIGIN: ${CORS_ORIGIN:-*}
+      UPLOADS_DIR: /data/uploads
+    volumes:
+      - api_uploads:/data/uploads
     expose:
       - "4000"
     healthcheck:
@@ -115,6 +118,7 @@ services:
 volumes:
   postgres_data:
   redis_data:
+  api_uploads:
   wa_sessions:
   tg_sessions:
   max_sessions:

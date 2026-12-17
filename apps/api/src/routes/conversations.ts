@@ -1,18 +1,44 @@
-import { ChannelType, ConversationStatus, MessageDirection, MessageStatus } from '@prisma/client';
+import { AccountStatus, ChannelType, ConversationStatus, MessageDirection, MessageStatus } from '@prisma/client';
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma';
 import { requireAuth } from '../lib/auth';
+import { normalizePhone } from '../lib/phone';
+import { saveBase64Media } from '../lib/uploads';
 import { emitToWorkspace, sendWorkerCommand } from '../lib/worker-bridge';
 
 const sendMessageSchema = z.object({
-  body: z.string().min(1).max(4000),
+  body: z.string().max(4000).optional().default(''),
+  mediaBase64: z.string().max(12_000_000).optional(),
+  mediaName: z.string().max(255).optional(),
+  mediaMime: z.string().max(128).optional(),
+});
+
+const startConversationSchema = z.object({
+  accountId: z.string().min(1),
+  phone: z.string().min(3),
+  name: z.string().optional(),
+  body: z.string().max(4000).optional(),
 });
 
 export async function conversationRoutes(app: FastifyInstance) {
+  app.get('/api/conversations/unread-count', { preHandler: requireAuth }, async (request) => {
+    const { workspaceId } = request.auth!;
+    const agg = await prisma.conversation.aggregate({
+      where: { workspaceId },
+      _sum: { unreadCount: true },
+    });
+    return { unreadCount: agg._sum.unreadCount || 0 };
+  });
+
   app.get('/api/conversations', { preHandler: requireAuth }, async (request) => {
     const { workspaceId } = request.auth!;
-    const query = request.query as { channel?: string; status?: string; unreadOnly?: string };
+    const query = request.query as {
+      channel?: string;
+      status?: string;
+      unreadOnly?: string;
+      search?: string;
+    };
 
     const where: Record<string, unknown> = { workspaceId };
     if (query.channel && Object.values(ChannelType).includes(query.channel as ChannelType)) {
@@ -24,6 +50,16 @@ export async function conversationRoutes(app: FastifyInstance) {
     if (query.unreadOnly === 'true') {
       where.unreadCount = { gt: 0 };
     }
+    if (query.search?.trim()) {
+      const q = query.search.trim();
+      where.contact = {
+        OR: [
+          { phone: { contains: q, mode: 'insensitive' } },
+          { name: { contains: q, mode: 'insensitive' } },
+          { tgUsername: { contains: q, mode: 'insensitive' } },
+        ],
+      };
+    }
 
     return prisma.conversation.findMany({
       where,
@@ -33,8 +69,107 @@ export async function conversationRoutes(app: FastifyInstance) {
         assignedTo: { select: { id: true, name: true, email: true } },
       },
       orderBy: { lastMessageAt: 'desc' },
-      take: 200,
+      take: 250,
     });
+  });
+
+  app.post('/api/conversations/start', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const parsed = startConversationSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'Выберите аккаунт и введите корректный номер' });
+    }
+    const { accountId, phone: rawPhone, name, body } = parsed.data;
+    const phone = normalizePhone(rawPhone) || rawPhone.trim();
+
+    const account = await prisma.channelAccount.findFirst({
+      where: { id: accountId, workspaceId },
+    });
+    if (!account) return reply.status(404).send({ error: 'Рабочий аккаунт не найден' });
+
+    const contact = await prisma.contact.upsert({
+      where: { workspaceId_phone: { workspaceId, phone } },
+      create: { workspaceId, phone, name: name?.trim() || null },
+      update: { ...(name?.trim() ? { name: name.trim() } : {}) },
+    });
+
+    const conversation = await prisma.conversation.upsert({
+      where: {
+        workspaceId_contactId_channel_accountId: {
+          workspaceId,
+          contactId: contact.id,
+          channel: account.channel,
+          accountId: account.id,
+        },
+      },
+      create: {
+        workspaceId,
+        contactId: contact.id,
+        accountId: account.id,
+        channel: account.channel,
+        lastMessage: body?.trim()?.slice(0, 200) || null,
+        lastMessageAt: new Date(),
+      },
+      update: {
+        ...(body?.trim() ? { lastMessage: body.trim().slice(0, 200), lastMessageAt: new Date() } : {}),
+        status: 'OPEN',
+      },
+      include: {
+        contact: true,
+        account: { select: { id: true, label: true, channel: true, phone: true, status: true } },
+      },
+    });
+
+    if (body?.trim()) {
+      const text = body.trim();
+      const message = await prisma.message.create({
+        data: {
+          conversationId: conversation.id,
+          accountId: account.id,
+          direction: MessageDirection.OUTGOING,
+          body: text,
+          status: MessageStatus.PENDING,
+        },
+      });
+      emitToWorkspace(workspaceId, 'message:new', { conversation, message });
+      await sendWorkerCommand(account.channel, {
+        type: 'message.send',
+        accountId: account.id,
+        workspaceId,
+        payload: {
+          messageId: message.id,
+          phone: contact.phone,
+          waJid: contact.waJid,
+          tgUserId: contact.tgUserId,
+          maxUserId: contact.maxUserId,
+          body: text,
+        },
+      });
+    }
+
+    return reply.status(201).send(conversation);
+  });
+
+  app.post('/api/conversations/sync', { preHandler: requireAuth }, async (request) => {
+    const { workspaceId } = request.auth!;
+    const accounts = await prisma.channelAccount.findMany({
+      where: {
+        workspaceId,
+        status: AccountStatus.CONNECTED,
+        channel: { in: [ChannelType.TELEGRAM, ChannelType.MAX] },
+      },
+    });
+
+    for (const acc of accounts) {
+      await sendWorkerCommand(acc.channel, {
+        type: 'chats.sync',
+        accountId: acc.id,
+        workspaceId,
+        payload: { limit: 25 },
+      });
+    }
+
+    return { ok: true, syncedAccounts: accounts.length };
   });
 
   app.get('/api/conversations/:id/messages', { preHandler: requireAuth }, async (request, reply) => {
@@ -46,7 +181,6 @@ export async function conversationRoutes(app: FastifyInstance) {
     });
     if (!conversation) return reply.status(404).send({ error: 'Чат не найден' });
 
-    // Reset unread counter when opened
     if (conversation.unreadCount > 0) {
       await prisma.conversation.update({
         where: { id: conversation.id },
@@ -66,7 +200,13 @@ export async function conversationRoutes(app: FastifyInstance) {
     const { id } = request.params as { id: string };
     const parsed = sendMessageSchema.safeParse(request.body);
     if (!parsed.success) {
-      return reply.status(400).send({ error: 'Текст сообщения не может быть пустым' });
+      return reply.status(400).send({ error: 'Некорректные данные сообщения' });
+    }
+
+    const text = (parsed.data.body || '').trim();
+    const { mediaBase64, mediaName, mediaMime } = parsed.data;
+    if (!text && !mediaBase64) {
+      return reply.status(400).send({ error: 'Введите текст или прикрепите файл' });
     }
 
     const conversation = await prisma.conversation.findFirst({
@@ -75,14 +215,23 @@ export async function conversationRoutes(app: FastifyInstance) {
     });
     if (!conversation) return reply.status(404).send({ error: 'Чат не найден' });
 
-    const body = parsed.data.body.trim();
+    let savedMedia: { url: string; mediaType: 'image' | 'document'; mime: string } | null = null;
+    if (mediaBase64) {
+      savedMedia = await saveBase64Media(mediaBase64, mediaName, mediaMime);
+    }
+
+    const preview =
+      text || (savedMedia?.mediaType === 'image' ? '[Фото]' : `[Файл] ${mediaName || ''}`).trim();
 
     const message = await prisma.message.create({
       data: {
         conversationId: conversation.id,
         accountId: conversation.accountId,
         direction: MessageDirection.OUTGOING,
-        body,
+        body: text,
+        mediaUrl: savedMedia?.url,
+        mediaType: savedMedia?.mediaType,
+        mediaName: mediaName || null,
         status: MessageStatus.PENDING,
       },
     });
@@ -90,7 +239,7 @@ export async function conversationRoutes(app: FastifyInstance) {
     const updatedConversation = await prisma.conversation.update({
       where: { id: conversation.id },
       data: {
-        lastMessage: body.slice(0, 200),
+        lastMessage: preview.slice(0, 200),
         lastMessageAt: new Date(),
         unreadCount: 0,
       },
@@ -112,7 +261,14 @@ export async function conversationRoutes(app: FastifyInstance) {
         waJid: conversation.contact.waJid,
         tgUserId: conversation.contact.tgUserId,
         maxUserId: conversation.contact.maxUserId,
-        body,
+        body: text,
+        ...(mediaBase64
+          ? {
+              mediaBase64,
+              mediaName: mediaName || 'file',
+              mediaMime: savedMedia?.mime || mediaMime || 'application/octet-stream',
+            }
+          : {}),
       },
     });
 

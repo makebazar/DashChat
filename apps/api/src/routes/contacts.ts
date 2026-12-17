@@ -172,6 +172,27 @@ export async function contactRoutes(app: FastifyInstance) {
     return { total: contacts.length, queued, fromCache, errors };
   });
 
+  app.patch('/api/contacts/:id', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const { id } = request.params as { id: string };
+    const body = (request.body as { name?: string; tags?: string[]; notes?: string }) || {};
+
+    const existing = await prisma.contact.findFirst({ where: { id, workspaceId } });
+    if (!existing) return reply.status(404).send({ error: 'Контакт не найден' });
+
+    const updated = await prisma.contact.update({
+      where: { id: existing.id },
+      data: {
+        ...(body.name !== undefined ? { name: body.name.trim() || null } : {}),
+        ...(body.tags !== undefined ? { tags: body.tags.map((t) => t.trim()).filter(Boolean) } : {}),
+        ...(body.notes !== undefined ? { notes: body.notes } : {}),
+      },
+    });
+
+    emitToWorkspace(workspaceId, 'contact:updated', updated);
+    return updated;
+  });
+
   app.delete('/api/contacts/:id', { preHandler: requireAuth }, async (request) => {
     const { workspaceId } = request.auth!;
     const { id } = request.params as { id: string };

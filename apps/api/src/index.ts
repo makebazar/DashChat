@@ -1,7 +1,10 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import { Server as SocketIOServer } from 'socket.io';
 import { verifyToken } from './lib/auth';
+import { getUploadFilePath } from './lib/uploads';
 import { setSocketServer, startWorkerBridge } from './lib/worker-bridge';
 import { startCampaignWorker } from './lib/campaign-queue';
 import { authRoutes } from './routes/auth';
@@ -13,8 +16,22 @@ import { conversationRoutes } from './routes/conversations';
 const PORT = Number(process.env.PORT || 4000);
 const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
 
+const MIME_BY_EXT: Record<string, string> = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+};
+
 async function main() {
-  const app = Fastify({ logger: true, bodyLimit: 5 * 1024 * 1024 });
+  const app = Fastify({ logger: true, bodyLimit: 15 * 1024 * 1024 });
 
   app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
     const raw = typeof body === 'string' ? body.trim() : '';
@@ -32,6 +49,21 @@ async function main() {
   });
 
   app.get('/health', async () => ({ status: 'ok', ts: new Date().toISOString() }));
+
+  app.get('/api/uploads/:filename', async (request, reply) => {
+    const { filename } = request.params as { filename: string };
+    const fullPath = getUploadFilePath(filename);
+    if (!fullPath) return reply.status(400).send({ error: 'Invalid filename' });
+    try {
+      const data = await fs.readFile(fullPath);
+      const ext = path.extname(filename).toLowerCase();
+      reply.header('Content-Type', MIME_BY_EXT[ext] || 'application/octet-stream');
+      reply.header('Cache-Control', 'public, max-age=31536000, immutable');
+      return reply.send(data);
+    } catch {
+      return reply.status(404).send({ error: 'File not found' });
+    }
+  });
 
   await authRoutes(app);
   await accountRoutes(app);

@@ -23,6 +23,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const [me, setMe] = useState<MeResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
+  const [unreadTotal, setUnreadTotal] = useState(0);
 
   useEffect(() => {
     if (!getToken()) {
@@ -33,18 +34,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       .then(setMe)
       .catch(() => router.replace('/login'));
 
+    const refreshUnread = () => {
+      apiFetch<{ unreadCount: number }>('/api/conversations/unread-count')
+        .then((r) => setUnreadTotal(r.unreadCount))
+        .catch(() => {});
+    };
+    refreshUnread();
+
     const sock = getSocket();
     if (!sock) return;
     setWsConnected(sock.connected);
     const onConnect = () => setWsConnected(true);
     const onDisconnect = () => setWsConnected(false);
+    const onMessageNew = () => refreshUnread();
     sock.on('connect', onConnect);
     sock.on('disconnect', onDisconnect);
+    sock.on('message:new', onMessageNew);
     return () => {
       sock.off('connect', onConnect);
       sock.off('disconnect', onDisconnect);
+      sock.off('message:new', onMessageNew);
     };
-  }, [router]);
+  }, [router, pathname]);
 
   const handleLogout = () => {
     disconnectSocket();
@@ -75,14 +86,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <Link
                 key={item.href}
                 href={item.href}
-                className={`flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition ${
+                className={`flex items-center justify-between rounded-xl px-3.5 py-2.5 text-sm font-medium transition ${
                   active
                     ? 'bg-indigo-600/20 text-indigo-300 ring-1 ring-indigo-500/30'
                     : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-100'
                 }`}
               >
-                <Icon className="h-4 w-4" />
-                {item.label}
+                <span className="flex items-center gap-3">
+                  <Icon className="h-4 w-4" />
+                  {item.label}
+                </span>
+                {item.href === '/inbox' && unreadTotal > 0 && (
+                  <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-indigo-600 px-1.5 text-[11px] font-semibold text-white">
+                    {unreadTotal > 99 ? '99+' : unreadTotal}
+                  </span>
+                )}
               </Link>
             );
           })}

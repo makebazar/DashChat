@@ -3,6 +3,7 @@ import { Server as SocketIOServer } from 'socket.io';
 import { prisma } from './prisma';
 import { redis, redisPub, redisSub } from './redis';
 import { normalizePhone } from './phone';
+import { saveBase64Media } from './uploads';
 
 export interface WorkerCommand {
   type:
@@ -13,7 +14,8 @@ export interface WorkerCommand {
     | 'contacts.check'
     | 'message.send'
     | 'profile.get'
-    | 'profile.update';
+    | 'profile.update'
+    | 'chats.sync';
   accountId: string;
   workspaceId: string;
   payload?: Record<string, unknown>;
@@ -27,7 +29,8 @@ export interface WorkerEvent {
     | 'message.incoming'
     | 'message.ack'
     | 'profile.data'
-    | 'profile.updated';
+    | 'profile.updated'
+    | 'chats.synced';
   channel: ChannelType;
   accountId: string;
   workspaceId: string;
@@ -156,8 +159,23 @@ async function handleWorkerEvent(evt: WorkerEvent) {
       const senderName = payload.senderName ? String(payload.senderName) : undefined;
       const externalId = payload.externalId ? String(payload.externalId) : undefined;
       const senderExternalId = payload.senderExternalId ? String(payload.senderExternalId) : undefined;
+      const mediaBase64 = payload.mediaBase64 ? String(payload.mediaBase64) : undefined;
+      const mediaName = payload.mediaName ? String(payload.mediaName) : undefined;
+      const mediaMime = payload.mediaMime ? String(payload.mediaMime) : undefined;
 
-      if (!phone || !body) return;
+      if (!phone || (!body && !mediaBase64)) return;
+
+      let savedMedia: { url: string; mediaType: 'image' | 'document' } | null = null;
+      if (mediaBase64) {
+        try {
+          const saved = await saveBase64Media(mediaBase64, mediaName, mediaMime);
+          savedMedia = { url: saved.url, mediaType: saved.mediaType };
+        } catch (err) {
+          console.error('[worker-bridge] Failed to save incoming media:', err);
+        }
+      }
+
+      const previewText = body || (savedMedia?.mediaType === 'image' ? '[Фото]' : `[Файл] ${mediaName || ''}`).trim();
 
       // Upsert contact
       const contact = await prisma.contact.upsert({
@@ -194,12 +212,12 @@ async function handleWorkerEvent(evt: WorkerEvent) {
           accountId,
           channel,
           unreadCount: 1,
-          lastMessage: body.slice(0, 200),
+          lastMessage: previewText.slice(0, 200),
           lastMessageAt: new Date(),
         },
         update: {
           unreadCount: { increment: 1 },
-          lastMessage: body.slice(0, 200),
+          lastMessage: previewText.slice(0, 200),
           lastMessageAt: new Date(),
           status: 'OPEN',
         },
@@ -215,6 +233,9 @@ async function handleWorkerEvent(evt: WorkerEvent) {
           accountId,
           direction: MessageDirection.INCOMING,
           body,
+          mediaUrl: savedMedia?.url,
+          mediaType: savedMedia?.mediaType,
+          mediaName,
           status: MessageStatus.DELIVERED,
           externalId,
         },
@@ -238,6 +259,80 @@ async function handleWorkerEvent(evt: WorkerEvent) {
       }
 
       emitToWorkspace(workspaceId, 'message:new', { conversation, message });
+      break;
+    }
+
+    case 'chats.synced': {
+      const items = (payload.chats as Array<{
+        phone: string;
+        senderName?: string;
+        senderExternalId?: string;
+        lastMessage?: string;
+        lastMessageAt?: string;
+        direction?: 'INCOMING' | 'OUTGOING';
+      }>) || [];
+
+      for (const item of items) {
+        const phone = normalizePhone(item.phone) || item.phone;
+        if (!phone) continue;
+
+        const contact = await prisma.contact.upsert({
+          where: { workspaceId_phone: { workspaceId, phone } },
+          create: {
+            workspaceId,
+            phone,
+            name: item.senderName || undefined,
+            ...(channel === ChannelType.WHATSAPP ? { hasWhatsApp: true, waJid: item.senderExternalId } : {}),
+            ...(channel === ChannelType.TELEGRAM ? { hasTelegram: true, tgUserId: item.senderExternalId } : {}),
+            ...(channel === ChannelType.MAX ? { hasMax: true, maxUserId: item.senderExternalId } : {}),
+          },
+          update: {
+            ...(item.senderName ? { name: item.senderName } : {}),
+            ...(channel === ChannelType.TELEGRAM && item.senderExternalId ? { hasTelegram: true, tgUserId: item.senderExternalId } : {}),
+            ...(channel === ChannelType.MAX && item.senderExternalId ? { hasMax: true, maxUserId: item.senderExternalId } : {}),
+          },
+        });
+
+        const msgDate = item.lastMessageAt ? new Date(item.lastMessageAt) : new Date();
+        const conv = await prisma.conversation.upsert({
+          where: {
+            workspaceId_contactId_channel_accountId: {
+              workspaceId,
+              contactId: contact.id,
+              channel,
+              accountId,
+            },
+          },
+          create: {
+            workspaceId,
+            contactId: contact.id,
+            accountId,
+            channel,
+            lastMessage: (item.lastMessage || '').slice(0, 200),
+            lastMessageAt: msgDate,
+          },
+          update: {},
+        });
+
+        // Add initial last message if conversation has zero messages
+        if (item.lastMessage) {
+          const existingCount = await prisma.message.count({ where: { conversationId: conv.id } });
+          if (existingCount === 0) {
+            await prisma.message.create({
+              data: {
+                conversationId: conv.id,
+                accountId,
+                direction: item.direction === 'OUTGOING' ? MessageDirection.OUTGOING : MessageDirection.INCOMING,
+                body: item.lastMessage,
+                status: MessageStatus.DELIVERED,
+                createdAt: msgDate,
+              },
+            });
+          }
+        }
+      }
+
+      emitToWorkspace(workspaceId, 'conversations:synced', { channel, accountId, count: items.length });
       break;
     }
 

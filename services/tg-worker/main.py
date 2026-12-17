@@ -412,7 +412,15 @@ class TelegramManager:
                     raise ValueError("Пользователь с таким номером не найден в Telegram (или скрыт настройками приватности)")
                 target = res.users[0]
 
-            sent = await state.client.send_message(target, body)
+            media_b64 = payload.get("mediaBase64")
+            media_name = payload.get("mediaName") or "file"
+            if media_b64:
+                raw_b64 = media_b64.split(",", 1)[-1]
+                buf = io.BytesIO(base64.b64decode(raw_b64))
+                buf.name = media_name
+                sent = await state.client.send_file(target, buf, caption=body or None)
+            else:
+                sent = await state.client.send_message(target, body)
             await self.publish(
                 "message.ack",
                 account_id,
@@ -537,6 +545,50 @@ class TelegramManager:
             )
 
 
+    async def sync_chats(self, cmd: dict):
+        account_id = cmd["accountId"]
+        workspace_id = cmd["workspaceId"]
+        limit = int((cmd.get("payload") or {}).get("limit", 25))
+        state = self.sessions.get(account_id)
+        if not state or not state.client.is_connected():
+            return
+
+        chats_out = []
+        try:
+            dialogs = await state.client.get_dialogs(limit=limit)
+            for d in dialogs:
+                if not d.is_user:
+                    continue
+                entity = d.entity
+                if getattr(entity, "bot", False) or getattr(entity, "is_self", False):
+                    continue
+                phone = getattr(entity, "phone", None)
+                if phone and not phone.startswith("+"):
+                    phone = "+" + phone
+                if not phone:
+                    phone = f"tg:{entity.id}"
+                name = " ".join(
+                    filter(None, [getattr(entity, "first_name", ""), getattr(entity, "last_name", "")])
+                ).strip() or getattr(entity, "username", "") or phone
+                last_msg = d.message
+                text = (getattr(last_msg, "raw_text", None) or "").strip() if last_msg else ""
+                direction = "OUTGOING" if (last_msg and getattr(last_msg, "out", False)) else "INCOMING"
+                dt = getattr(last_msg, "date", None)
+                chats_out.append(
+                    {
+                        "phone": phone,
+                        "senderName": name,
+                        "senderExternalId": str(entity.id),
+                        "lastMessage": text or "[Медиа]",
+                        "lastMessageAt": dt.isoformat() if dt else None,
+                        "direction": direction,
+                    }
+                )
+            await self.publish("chats.synced", account_id, workspace_id, {"chats": chats_out})
+        except Exception as exc:
+            print(f"[tg-worker] sync_chats error: {exc}")
+
+
 async def main():
     rdb = aioredis.from_url(REDIS_URL, decode_responses=True)
     manager = TelegramManager(rdb)
@@ -579,6 +631,8 @@ async def main():
                 asyncio.create_task(manager.get_profile(cmd))
             elif cmd_type == "profile.update":
                 asyncio.create_task(manager.update_profile(cmd))
+            elif cmd_type == "chats.sync":
+                asyncio.create_task(manager.sync_chats(cmd))
         except Exception as exc:
             print(f"[tg-worker] Command handling error: {exc}")
 

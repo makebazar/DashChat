@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -328,6 +329,9 @@ func (m *Manager) sendMessage(ctx context.Context, cmd WorkerCommand) {
 	phone, _ := cmd.Payload["phone"].(string)
 	waJidStr, _ := cmd.Payload["waJid"].(string)
 	body, _ := cmd.Payload["body"].(string)
+	mediaBase64, _ := cmd.Payload["mediaBase64"].(string)
+	mediaName, _ := cmd.Payload["mediaName"].(string)
+	mediaMime, _ := cmd.Payload["mediaMime"].(string)
 
 	m.mu.RLock()
 	entry, ok := m.sessions[cmd.AccountID]
@@ -357,9 +361,99 @@ func (m *Manager) sendMessage(ctx context.Context, cmd WorkerCommand) {
 		targetJID = types.NewJID(digits, types.DefaultUserServer)
 	}
 
-	resp, err := entry.Client.SendMessage(ctx, targetJID, &waE2E.Message{
-		Conversation: proto.String(body),
-	})
+	var waMsg *waE2E.Message
+	if mediaBase64 != "" {
+		rawB64 := mediaBase64
+		if idx := strings.Index(rawB64, ","); idx != -1 {
+			rawB64 = rawB64[idx+1:]
+		}
+		fileBytes, decErr := base64.StdEncoding.DecodeString(rawB64)
+		if decErr != nil {
+			m.publish(ctx, WorkerEvent{
+				Type:        "message.ack",
+				AccountID:   cmd.AccountID,
+				WorkspaceID: cmd.WorkspaceID,
+				Payload: map[string]interface{}{
+					"messageId":   messageID,
+					"recipientId": recipientID,
+					"ok":          false,
+					"error":       "Failed to decode attachment: " + decErr.Error(),
+				},
+			})
+			return
+		}
+		if mediaMime == "" {
+			mediaMime = "application/octet-stream"
+		}
+		if mediaName == "" {
+			mediaName = "file"
+		}
+		if strings.HasPrefix(mediaMime, "image/") {
+			up, upErr := entry.Client.Upload(ctx, fileBytes, whatsmeow.MediaImage)
+			if upErr != nil {
+				m.publish(ctx, WorkerEvent{
+					Type:        "message.ack",
+					AccountID:   cmd.AccountID,
+					WorkspaceID: cmd.WorkspaceID,
+					Payload: map[string]interface{}{
+						"messageId":   messageID,
+						"recipientId": recipientID,
+						"ok":          false,
+						"error":       upErr.Error(),
+					},
+				})
+				return
+			}
+			waMsg = &waE2E.Message{
+				ImageMessage: &waE2E.ImageMessage{
+					Caption:       proto.String(body),
+					Mimetype:      proto.String(mediaMime),
+					URL:           &up.URL,
+					DirectPath:    &up.DirectPath,
+					MediaKey:      up.MediaKey,
+					FileEncSHA256: up.FileEncSHA256,
+					FileSHA256:    up.FileSHA256,
+					FileLength:    &up.FileLength,
+				},
+			}
+		} else {
+			up, upErr := entry.Client.Upload(ctx, fileBytes, whatsmeow.MediaDocument)
+			if upErr != nil {
+				m.publish(ctx, WorkerEvent{
+					Type:        "message.ack",
+					AccountID:   cmd.AccountID,
+					WorkspaceID: cmd.WorkspaceID,
+					Payload: map[string]interface{}{
+						"messageId":   messageID,
+						"recipientId": recipientID,
+						"ok":          false,
+						"error":       upErr.Error(),
+					},
+				})
+				return
+			}
+			waMsg = &waE2E.Message{
+				DocumentMessage: &waE2E.DocumentMessage{
+					Caption:       proto.String(body),
+					FileName:      proto.String(mediaName),
+					Title:         proto.String(mediaName),
+					Mimetype:      proto.String(mediaMime),
+					URL:           &up.URL,
+					DirectPath:    &up.DirectPath,
+					MediaKey:      up.MediaKey,
+					FileEncSHA256: up.FileEncSHA256,
+					FileSHA256:    up.FileSHA256,
+					FileLength:    &up.FileLength,
+				},
+			}
+		}
+	} else {
+		waMsg = &waE2E.Message{
+			Conversation: proto.String(body),
+		}
+	}
+
+	resp, err := entry.Client.SendMessage(ctx, targetJID, waMsg)
 	if err != nil {
 		m.publish(ctx, WorkerEvent{
 			Type:        "message.ack",
