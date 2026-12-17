@@ -76,6 +76,42 @@ model Workspace {
   contacts      Contact[]
   campaigns     Campaign[]
   conversations Conversation[]
+  aiSettings    AiSettings?
+}
+
+model AiSettings {
+  id                    String        @id @default(cuid())
+  workspaceId           String        @unique
+  provider              String        @default("POLZA_AI")
+  baseUrl               String        @default("https://polza.ai/api/v1")
+  apiKey                String?
+  model                 String        @default("openai/gpt-4o-mini")
+  temperature           Float         @default(0.7)
+  maxTokens             Int           @default(500)
+  assistantName         String        @default("Анна")
+  assistantRole         String        @default("Менеджер по продажам")
+  companyName           String        @default("")
+  tone                  String        @default("friendly")
+  replyLength           String        @default("short")
+  useEmoji              Boolean       @default(true)
+  systemPrompt          String        @default("Ты вежливый и компетентный менеджер. Отвечай по делу, помогай клиенту и мягко веди диалог к целевому действию.")
+  knowledgeBase         String        @default("")
+  forbiddenTopics       String        @default("")
+  examplePairs          Json          @default("[]")
+  autoReplyEnabled      Boolean       @default(false)
+  autoReplyChannels     ChannelType[] @default([WHATSAPP, TELEGRAM, MAX])
+  replyDelayMinSec      Int           @default(3)
+  replyDelayMaxSec      Int           @default(8)
+  historyLimit          Int           @default(12)
+  pauseOnHumanReply     Boolean       @default(true)
+  handoffKeywords       String[]      @default(["оператор", "менеджер", "человек", "жалоба"])
+  handoffPhrase         String        @default("Передаю ваш вопрос живому специалисту, он скоро ответит!")
+  copilotEnabled        Boolean       @default(true)
+  campaignRewritePrompt String        @default("Перефразируй сообщение естественно и дружелюбно, сохранив смысл, цифры и ссылки. Не добавляй лишней воды. Верни только готовый текст сообщения.")
+  createdAt             DateTime      @default(now())
+  updatedAt             DateTime      @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 }
 
 model User {
@@ -156,6 +192,8 @@ model Campaign {
   workspaceId     String
   name            String
   template        String
+  useAiRewrite    Boolean        @default(false)
+  aiRewritePrompt String?
   channelPriority ChannelType[]  @default([TELEGRAM, WHATSAPP])
   delayMinSec     Int            @default(15)
   delayMaxSec     Int            @default(45)
@@ -199,6 +237,7 @@ model Conversation {
   accountId     String
   channel       ChannelType
   status        ConversationStatus @default(OPEN)
+  aiEnabled     Boolean?
   assignedToId  String?
   unreadCount   Int                @default(0)
   lastMessage   String?

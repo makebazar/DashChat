@@ -104,10 +104,20 @@ export function startCampaignWorker() {
         return;
       }
 
-      const text = renderTemplate(campaign.template, {
+      let text = renderTemplate(campaign.template, {
         name: recipient.contact.name,
         phone: recipient.contact.phone,
       });
+
+      if (campaign.useAiRewrite) {
+        const { rewriteCampaignMessage } = await import('./ai');
+        text = await rewriteCampaignMessage(
+          workspaceId,
+          text,
+          { name: recipient.contact.name, phone: recipient.contact.phone },
+          campaign.aiRewritePrompt
+        );
+      }
 
       // Upsert conversation so outgoing message appears in Unified Inbox immediately
       const conversation = await prisma.conversation.upsert({

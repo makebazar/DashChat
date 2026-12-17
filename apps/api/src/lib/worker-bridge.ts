@@ -259,6 +259,13 @@ async function handleWorkerEvent(evt: WorkerEvent) {
       }
 
       emitToWorkspace(workspaceId, 'message:new', { conversation, message });
+
+      // Trigger AI auto-reply in background if enabled for this workspace/channel/chat
+      import('./ai')
+        .then(({ triggerAutoReplyIfEnabled }) =>
+          triggerAutoReplyIfEnabled(workspaceId, conversation.id, previewText)
+        )
+        .catch((err) => console.error('[worker-bridge] AI auto-reply hook error:', err));
       break;
     }
 

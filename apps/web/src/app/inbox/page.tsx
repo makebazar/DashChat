@@ -17,6 +17,9 @@ import {
   FileText,
   PanelRight,
   Tag,
+  Sparkles,
+  Bot,
+  Loader2,
 } from 'lucide-react';
 import { AppShell } from '@/components/AppShell';
 import { API_URL, apiFetch, getSocket } from '@/lib/api';
@@ -45,6 +48,7 @@ interface Conversation {
   id: string;
   channel: 'WHATSAPP' | 'TELEGRAM' | 'MAX';
   status: 'OPEN' | 'IN_PROGRESS' | 'CLOSED';
+  aiEnabled?: boolean | null;
   unreadCount: number;
   lastMessage: string | null;
   lastMessageAt: string;
@@ -107,7 +111,6 @@ export default function InboxPage() {
 
   // Filters
   const [filterChannel, setFilterChannel] = useState<string>('ALL');
-  const [filterStatus, setFilterStatus] = useState<string>('ALL');
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [search, setSearch] = useState('');
   const [soundEnabled, setSoundEnabled] = useState(true);
@@ -149,7 +152,6 @@ export default function InboxPage() {
   const loadConversations = async () => {
     const params = new URLSearchParams();
     if (filterChannel !== 'ALL') params.set('channel', filterChannel);
-    if (filterStatus !== 'ALL') params.set('status', filterStatus);
     if (unreadOnly) params.set('unreadOnly', 'true');
     if (search.trim()) params.set('search', search.trim());
     const qs = params.toString() ? `?${params.toString()}` : '';
@@ -172,7 +174,7 @@ export default function InboxPage() {
       loadConversations();
     }, 150);
     return () => clearTimeout(timer);
-  }, [filterChannel, filterStatus, unreadOnly, search]);
+  }, [filterChannel, unreadOnly, search]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -301,11 +303,31 @@ export default function InboxPage() {
     }
   };
 
-  const handleStatusChange = async (status: Conversation['status']) => {
-    if (!selectedId) return;
-    const updated = await apiFetch<Conversation>(`/api/conversations/${selectedId}`, {
+  const [suggestingAi, setSuggestingAi] = useState(false);
+
+  const handleAiSuggest = async () => {
+    if (!selectedId || suggestingAi) return;
+    setSuggestingAi(true);
+    try {
+      const res = await apiFetch<{ suggestion: string }>(`/api/conversations/${selectedId}/ai-suggest`, {
+        method: 'POST',
+      });
+      if (res.suggestion) {
+        setDraft(res.suggestion);
+      }
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Не удалось сгенерировать ответ AI');
+    } finally {
+      setSuggestingAi(false);
+    }
+  };
+
+  const handleToggleChatAi = async () => {
+    if (!selected) return;
+    const nextVal = selected.aiEnabled === false ? true : false;
+    const updated = await apiFetch<Conversation>(`/api/conversations/${selected.id}/ai`, {
       method: 'PATCH',
-      body: JSON.stringify({ status }),
+      body: JSON.stringify({ aiEnabled: nextVal }),
     });
     setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
   };
@@ -515,7 +537,7 @@ export default function InboxPage() {
               ))}
             </div>
 
-            {/* Unread & Status filter */}
+            {/* Unread toggle */}
             <div className="flex items-center justify-between gap-2 text-xs">
               <button
                 onClick={() => setUnreadOnly((v) => !v)}
@@ -525,18 +547,8 @@ export default function InboxPage() {
                     : 'bg-slate-800/60 text-slate-400 hover:text-white'
                 }`}
               >
-                Непрочитанные
+                Только непрочитанные
               </button>
-              <select
-                value={filterStatus}
-                onChange={(e) => setFilterStatus(e.target.value)}
-                className="rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-300 outline-none"
-              >
-                <option value="ALL">Все статусы</option>
-                <option value="OPEN">Открыт</option>
-                <option value="IN_PROGRESS">В работе</option>
-                <option value="CLOSED">Закрыт</option>
-              </select>
             </div>
           </div>
 
@@ -615,15 +627,18 @@ export default function InboxPage() {
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
-                  <select
-                    value={selected.status}
-                    onChange={(e) => handleStatusChange(e.target.value as Conversation['status'])}
-                    className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 outline-none"
+                  <button
+                    onClick={handleToggleChatAi}
+                    title="Включить или поставить на паузу AI-автоответчик для этого диалога"
+                    className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                      selected.aiEnabled === false
+                        ? 'bg-slate-800 text-slate-400 hover:text-white'
+                        : 'bg-indigo-600/20 text-indigo-300 ring-1 ring-indigo-500/30 hover:bg-indigo-600/30'
+                    }`}
                   >
-                    <option value="OPEN">Открыт</option>
-                    <option value="IN_PROGRESS">В работе</option>
-                    <option value="CLOSED">Закрыт</option>
-                  </select>
+                    <Bot className="h-3.5 w-3.5" />
+                    {selected.aiEnabled === false ? 'AI: пауза' : 'AI: активен'}
+                  </button>
                   <button
                     onClick={() => setShowCrmPanel((v) => !v)}
                     title="Карточка клиента"
@@ -767,6 +782,21 @@ export default function InboxPage() {
                     }}
                   />
                 </label>
+
+                <button
+                  type="button"
+                  onClick={handleAiSuggest}
+                  disabled={suggestingAi}
+                  title="Сгенерировать черновик ответа через AI-ассистента"
+                  className="flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-indigo-500/40 bg-indigo-600/15 px-3 text-xs font-medium text-indigo-200 hover:bg-indigo-600/25 disabled:opacity-50"
+                >
+                  {suggestingAi ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-4 w-4" />
+                  )}
+                  AI
+                </button>
 
                 <textarea
                   rows={1}

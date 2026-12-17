@@ -9,6 +9,8 @@ interface Campaign {
   id: string;
   name: string;
   template: string;
+  useAiRewrite?: boolean;
+  aiRewritePrompt?: string | null;
   channelPriority: ('WHATSAPP' | 'TELEGRAM' | 'MAX')[];
   delayMinSec: number;
   delayMaxSec: number;
@@ -25,6 +27,8 @@ export default function CampaignsPage() {
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState('');
   const [template, setTemplate] = useState('{Добрый день|Здравствуйте}, {name}! ');
+  const [useAiRewrite, setUseAiRewrite] = useState(false);
+  const [aiRewritePrompt, setAiRewritePrompt] = useState('');
   const [cascade, setCascade] = useState<'MAX_TG_WA' | 'TG_MAX_WA' | 'TG_WA' | 'WA_TG' | 'MAX' | 'TG' | 'WA'>('MAX_TG_WA');
   const [delayMin, setDelayMin] = useState(15);
   const [delayMax, setDelayMax] = useState(45);
@@ -71,6 +75,8 @@ export default function CampaignsPage() {
         body: JSON.stringify({
           name,
           template,
+          useAiRewrite,
+          aiRewritePrompt: aiRewritePrompt.trim() || undefined,
           channelPriority: priorityMap[cascade],
           delayMinSec: Number(delayMin),
           delayMaxSec: Number(delayMax),
@@ -79,6 +85,8 @@ export default function CampaignsPage() {
       });
       setCampaigns((prev) => [created, ...prev]);
       setName('');
+      setUseAiRewrite(false);
+      setAiRewritePrompt('');
       setShowForm(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка создания кампании');
@@ -160,6 +168,26 @@ export default function CampaignsPage() {
                 onChange={(e) => setTemplate(e.target.value)}
                 className="w-full rounded-xl border border-slate-700 bg-slate-900 p-3 text-sm text-white outline-none focus:border-indigo-500"
               />
+            </div>
+
+            <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/5 p-3.5 space-y-2.5">
+              <label className="flex cursor-pointer items-center gap-2.5 text-xs font-medium text-indigo-200">
+                <input
+                  type="checkbox"
+                  checked={useAiRewrite}
+                  onChange={(e) => setUseAiRewrite(e.target.checked)}
+                  className="rounded border-slate-600 bg-slate-950"
+                />
+                ✨ Уникализировать текст для каждого клиента через AI (защита от антиспама)
+              </label>
+              {useAiRewrite && (
+                <input
+                  value={aiRewritePrompt}
+                  onChange={(e) => setAiRewritePrompt(e.target.value)}
+                  placeholder="Доп. инструкция для AI (опционально, иначе используется из раздела AI-ассистент)"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white"
+                />
+              )}
             </div>
 
             <div className="grid gap-4 md:grid-cols-3">

@@ -12,6 +12,7 @@ import { accountRoutes } from './routes/accounts';
 import { contactRoutes } from './routes/contacts';
 import { campaignRoutes } from './routes/campaigns';
 import { conversationRoutes } from './routes/conversations';
+import { aiRoutes } from './routes/ai';
 
 const PORT = Number(process.env.PORT || 4000);
 const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
@@ -70,6 +71,7 @@ async function main() {
   await contactRoutes(app);
   await campaignRoutes(app);
   await conversationRoutes(app);
+  await aiRoutes(app);
 
   // Attach Socket.IO to Fastify's underlying HTTP server
   const io = new SocketIOServer(app.server, {

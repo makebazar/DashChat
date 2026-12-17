@@ -9,6 +9,8 @@ import { emitToWorkspace } from '../lib/worker-bridge';
 const createCampaignSchema = z.object({
   name: z.string().min(1),
   template: z.string().min(1),
+  useAiRewrite: z.boolean().optional().default(false),
+  aiRewritePrompt: z.string().max(2000).optional(),
   channelPriority: z.array(z.nativeEnum(ChannelType)).min(1).default([ChannelType.TELEGRAM, ChannelType.WHATSAPP]),
   delayMinSec: z.number().int().min(1).max(3600).default(15),
   delayMaxSec: z.number().int().min(1).max(3600).default(45),
@@ -31,7 +33,17 @@ export async function campaignRoutes(app: FastifyInstance) {
     if (!parsed.success) {
       return reply.status(400).send({ error: parsed.error.flatten() });
     }
-    const { name, template, channelPriority, delayMinSec, delayMaxSec, contactIds, tag } = parsed.data;
+    const {
+      name,
+      template,
+      useAiRewrite,
+      aiRewritePrompt,
+      channelPriority,
+      delayMinSec,
+      delayMaxSec,
+      contactIds,
+      tag,
+    } = parsed.data;
 
     const contacts = await prisma.contact.findMany({
       where: {
@@ -51,6 +63,8 @@ export async function campaignRoutes(app: FastifyInstance) {
         workspaceId,
         name: name.trim(),
         template,
+        useAiRewrite,
+        aiRewritePrompt: aiRewritePrompt?.trim() || null,
         channelPriority,
         delayMinSec,
         delayMaxSec: Math.max(delayMinSec, delayMaxSec),

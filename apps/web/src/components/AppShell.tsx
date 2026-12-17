@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
-import { MessageSquare, Users, Send, Smartphone, LogOut, Radio } from 'lucide-react';
+import { MessageSquare, Users, Send, Smartphone, LogOut, Radio, Sparkles } from 'lucide-react';
 import { apiFetch, clearToken, disconnectSocket, getSocket, getToken } from '@/lib/api';
 
 interface MeResponse {
@@ -16,6 +16,7 @@ const navItems = [
   { href: '/contacts', label: 'База и Чекер', icon: Users },
   { href: '/campaigns', label: 'Рассылки', icon: Send },
   { href: '/accounts', label: 'Аккаунты', icon: Smartphone },
+  { href: '/ai', label: 'AI-ассистент', icon: Sparkles },
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {

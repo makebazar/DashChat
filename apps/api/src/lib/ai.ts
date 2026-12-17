@@ -1,0 +1,362 @@
+import { AiSettings, MessageDirection, MessageStatus } from '@prisma/client';
+import { prisma } from './prisma';
+import { emitToWorkspace, sendWorkerCommand } from './worker-bridge';
+
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface ExamplePair {
+  user: string;
+  assistant: string;
+}
+
+const TONE_INSTRUCTIONS: Record<string, string> = {
+  friendly: 'Общайся дружелюбно, тепло и естественно, как живой заботливый менеджер.',
+  formal: 'Общайся в деловом, вежливом и уважительном стиле (на «Вы»).',
+  expert: 'Общайся уверенно и экспертно, опираясь на факты и конкретику.',
+  concise: 'Отвечай максимально коротко, чётко и без лишней воды.',
+};
+
+const LENGTH_INSTRUCTIONS: Record<string, string> = {
+  short: 'Длина ответа: 1–2 коротких предложения (как в обычной переписке в мессенджере).',
+  medium: 'Длина ответа: 2–4 предложения, структурированно и легко читаемо.',
+  detailed: 'Можно давать развёрнутые и подробные ответы с деталями.',
+};
+
+export async function getOrCreateAiSettings(workspaceId: string): Promise<AiSettings> {
+  return prisma.aiSettings.upsert({
+    where: { workspaceId },
+    create: { workspaceId },
+    update: {},
+  });
+}
+
+export function buildSystemPrompt(
+  settings: AiSettings,
+  contact?: { name?: string | null; phone?: string | null; tags?: string[]; notes?: string | null }
+): string {
+  const parts: string[] = [];
+
+  parts.push(
+    `Твоё имя: ${settings.assistantName || 'Ассистент'}.` +
+      (settings.assistantRole ? ` Твоя роль: ${settings.assistantRole}.` : '') +
+      (settings.companyName ? ` Компания: ${settings.companyName}.` : '')
+  );
+
+  parts.push(TONE_INSTRUCTIONS[settings.tone] || TONE_INSTRUCTIONS.friendly);
+  parts.push(LENGTH_INSTRUCTIONS[settings.replyLength] || LENGTH_INSTRUCTIONS.short);
+  parts.push(
+    settings.useEmoji
+      ? 'Уместно и аккуратно используй 1–2 эмодзи, если это подходит по контексту.'
+      : 'Не используй эмодзи в ответах.'
+  );
+
+  if (settings.systemPrompt?.trim()) {
+    parts.push(`\nОсновные инструкции:\n${settings.systemPrompt.trim()}`);
+  }
+
+  if (settings.knowledgeBase?.trim()) {
+    parts.push(
+      `\nБаза знаний компании (опирайся строго на эти факты, не выдумывай цены и условия):\n${settings.knowledgeBase.trim()}`
+    );
+  }
+
+  if (settings.forbiddenTopics?.trim()) {
+    parts.push(`\nЗапрещённые темы и ограничения (никогда не нарушай):\n${settings.forbiddenTopics.trim()}`);
+  }
+
+  if (contact) {
+    const info = [
+      contact.name ? `Имя клиента: ${contact.name}` : null,
+      contact.phone ? `Телефон: ${contact.phone}` : null,
+      contact.tags && contact.tags.length > 0 ? `Теги: ${contact.tags.join(', ')}` : null,
+      contact.notes ? `Заметки менеджера: ${contact.notes}` : null,
+    ].filter(Boolean);
+    if (info.length > 0) {
+      parts.push(`\nДанные о текущем клиенте:\n${info.join('\n')}`);
+    }
+  }
+
+  parts.push(
+    '\nОтвечай от первого лица как живой сотрудник в мессенджере. Не пиши «Как ИИ...» и не добавляй служебных префиксов.'
+  );
+
+  return parts.join('\n');
+}
+
+export function parseExamplePairs(raw: unknown): ExamplePair[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (item): item is ExamplePair =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof (item as ExamplePair).user === 'string' &&
+        typeof (item as ExamplePair).assistant === 'string' &&
+        (item as ExamplePair).user.trim().length > 0 &&
+        (item as ExamplePair).assistant.trim().length > 0
+    )
+    .slice(0, 20);
+}
+
+export async function callLlm(
+  settings: Pick<AiSettings, 'baseUrl' | 'apiKey' | 'model' | 'temperature' | 'maxTokens'>,
+  messages: ChatMessage[]
+): Promise<{ content: string; model: string }> {
+  const apiKey = settings.apiKey?.trim();
+  if (!apiKey) {
+    throw new Error('Не задан API-ключ LLM (укажите его в разделе «AI-ассистент»)');
+  }
+
+  const baseUrl = (settings.baseUrl || 'https://polza.ai/api/v1').replace(/\/+$/, '');
+  const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45000);
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: settings.model || 'openai/gpt-4o-mini',
+        messages,
+        temperature: settings.temperature ?? 0.7,
+        max_tokens: settings.maxTokens ?? 500,
+      }),
+      signal: controller.signal,
+    });
+
+    const data = (await res.json().catch(() => ({}))) as {
+      choices?: Array<{ message?: { content?: string } }>;
+      model?: string;
+      error?: { message?: string } | string;
+    };
+
+    if (!res.ok) {
+      const errMsg =
+        typeof data.error === 'string'
+          ? data.error
+          : data.error?.message || `HTTP ${res.status} от LLM API`;
+      throw new Error(errMsg);
+    }
+
+    const content = data.choices?.[0]?.message?.content?.trim();
+    if (!content) {
+      throw new Error('LLM вернула пустой ответ');
+    }
+
+    return { content, model: data.model || settings.model };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function generateConversationReply(
+  workspaceId: string,
+  conversationId: string
+): Promise<string> {
+  const settings = await getOrCreateAiSettings(workspaceId);
+  const conversation = await prisma.conversation.findFirst({
+    where: { id: conversationId, workspaceId },
+    include: { contact: true },
+  });
+  if (!conversation) {
+    throw new Error('Диалог не найден');
+  }
+
+  const limit = Math.max(2, Math.min(40, settings.historyLimit || 12));
+  const recentMessages = await prisma.message.findMany({
+    where: { conversationId: conversation.id },
+    orderBy: { createdAt: 'desc' },
+    take: limit,
+  });
+  recentMessages.reverse();
+
+  const llmMessages: ChatMessage[] = [
+    { role: 'system', content: buildSystemPrompt(settings, conversation.contact) },
+  ];
+
+  // Few-shot examples
+  for (const ex of parseExamplePairs(settings.examplePairs)) {
+    llmMessages.push({ role: 'user', content: ex.user });
+    llmMessages.push({ role: 'assistant', content: ex.assistant });
+  }
+
+  // Real conversation history
+  for (const m of recentMessages) {
+    const content = (m.body || '').trim() || (m.mediaName ? `[Файл: ${m.mediaName}]` : '[Медиа]');
+    llmMessages.push({
+      role: m.direction === MessageDirection.INCOMING ? 'user' : 'assistant',
+      content,
+    });
+  }
+
+  const { content } = await callLlm(settings, llmMessages);
+  return content;
+}
+
+export async function rewriteCampaignMessage(
+  workspaceId: string,
+  baseText: string,
+  contact: { name?: string | null; phone?: string | null },
+  customPrompt?: string | null
+): Promise<string> {
+  try {
+    const settings = await getOrCreateAiSettings(workspaceId);
+    if (!settings.apiKey?.trim()) {
+      return baseText;
+    }
+
+    const instruction =
+      customPrompt?.trim() ||
+      settings.campaignRewritePrompt ||
+      'Перефразируй сообщение естественно и дружелюбно, сохранив смысл, цифры и ссылки. Верни только готовый текст.';
+
+    const { content } = await callLlm(
+      { ...settings, temperature: Math.max(0.7, settings.temperature) },
+      [
+        {
+          role: 'system',
+          content:
+            `${instruction}\nТвоё имя: ${settings.assistantName}. Тон: ${TONE_INSTRUCTIONS[settings.tone] || ''}` +
+            (contact.name ? `\nИмя получателя: ${contact.name}` : ''),
+        },
+        {
+          role: 'user',
+          content: `Исходный текст рассылки:\n${baseText}`,
+        },
+      ]
+    );
+    return content || baseText;
+  } catch (err) {
+    console.error('[ai] Campaign rewrite failed, falling back to original text:', err);
+    return baseText;
+  }
+}
+
+/**
+ * Called asynchronously after an incoming message is saved.
+ * Checks if AI auto-reply is enabled for this workspace/channel/conversation,
+ * handles handoff keywords, waits a natural human-like delay, and sends the reply.
+ */
+export async function triggerAutoReplyIfEnabled(
+  workspaceId: string,
+  conversationId: string,
+  incomingText: string
+) {
+  try {
+    const settings = await prisma.aiSettings.findUnique({ where: { workspaceId } });
+    if (!settings || !settings.autoReplyEnabled || !settings.apiKey?.trim()) {
+      return;
+    }
+
+    const conversation = await prisma.conversation.findFirst({
+      where: { id: conversationId, workspaceId },
+      include: { contact: true, account: true },
+    });
+    if (!conversation) return;
+
+    // Respect per-conversation toggle (false = paused by operator)
+    if (conversation.aiEnabled === false) return;
+    // Check allowed channels unless explicitly forced true on this conversation
+    if (conversation.aiEnabled !== true && !settings.autoReplyChannels.includes(conversation.channel)) {
+      return;
+    }
+
+    // Check handoff keywords
+    const lower = incomingText.toLowerCase();
+    const matchedKeyword = (settings.handoffKeywords || []).find(
+      (kw) => kw.trim().length > 0 && lower.includes(kw.trim().toLowerCase())
+    );
+
+    if (matchedKeyword) {
+      await prisma.conversation.update({
+        where: { id: conversation.id },
+        data: { aiEnabled: false },
+      });
+      if (settings.handoffPhrase?.trim()) {
+        await sendAiMessage(workspaceId, conversation, settings.handoffPhrase.trim());
+      }
+      return;
+    }
+
+    // Human-like delay before replying
+    const minSec = Math.max(1, settings.replyDelayMinSec || 3);
+    const maxSec = Math.max(minSec, settings.replyDelayMaxSec || 8);
+    const delayMs = Math.floor((minSec + Math.random() * (maxSec - minSec)) * 1000);
+
+    setTimeout(async () => {
+      try {
+        // Re-check conversation in case human operator jumped in during delay
+        const freshConv = await prisma.conversation.findFirst({
+          where: { id: conversationId, workspaceId },
+          include: { contact: true, account: true },
+        });
+        if (!freshConv || freshConv.aiEnabled === false) return;
+
+        const replyText = await generateConversationReply(workspaceId, conversationId);
+        if (!replyText) return;
+        await sendAiMessage(workspaceId, freshConv, replyText);
+      } catch (err) {
+        console.error('[ai] Auto-reply execution failed:', err);
+      }
+    }, delayMs);
+  } catch (err) {
+    console.error('[ai] triggerAutoReplyIfEnabled error:', err);
+  }
+}
+
+async function sendAiMessage(
+  workspaceId: string,
+  conversation: {
+    id: string;
+    accountId: string;
+    channel: 'WHATSAPP' | 'TELEGRAM' | 'MAX';
+    contact: { phone: string; waJid: string | null; tgUserId: string | null; maxUserId: string | null };
+  },
+  body: string
+) {
+  const message = await prisma.message.create({
+    data: {
+      conversationId: conversation.id,
+      accountId: conversation.accountId,
+      direction: MessageDirection.OUTGOING,
+      body,
+      status: MessageStatus.PENDING,
+    },
+  });
+
+  const updatedConversation = await prisma.conversation.update({
+    where: { id: conversation.id },
+    data: {
+      lastMessage: body.slice(0, 200),
+      lastMessageAt: new Date(),
+    },
+    include: {
+      contact: true,
+      account: { select: { id: true, label: true, channel: true, phone: true, status: true } },
+    },
+  });
+
+  emitToWorkspace(workspaceId, 'message:new', { conversation: updatedConversation, message });
+
+  await sendWorkerCommand(conversation.channel, {
+    type: 'message.send',
+    accountId: conversation.accountId,
+    workspaceId,
+    payload: {
+      messageId: message.id,
+      phone: conversation.contact.phone,
+      waJid: conversation.contact.waJid,
+      tgUserId: conversation.contact.tgUserId,
+      maxUserId: conversation.contact.maxUserId,
+      body,
+    },
+  });
+}

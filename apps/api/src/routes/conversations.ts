@@ -236,12 +236,17 @@ export async function conversationRoutes(app: FastifyInstance) {
       },
     });
 
+    // Pause AI auto-reply for this chat if human operator stepped in
+    const aiSettings = await prisma.aiSettings.findUnique({ where: { workspaceId } });
+    const shouldPauseAi = Boolean(aiSettings?.pauseOnHumanReply);
+
     const updatedConversation = await prisma.conversation.update({
       where: { id: conversation.id },
       data: {
         lastMessage: preview.slice(0, 200),
         lastMessageAt: new Date(),
         unreadCount: 0,
+        ...(shouldPauseAi ? { aiEnabled: false } : {}),
       },
       include: {
         contact: true,
@@ -273,6 +278,40 @@ export async function conversationRoutes(app: FastifyInstance) {
     });
 
     return reply.status(201).send(message);
+  });
+
+  app.post('/api/conversations/:id/ai-suggest', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const { id } = request.params as { id: string };
+    try {
+      const { generateConversationReply } = await import('../lib/ai');
+      const suggestion = await generateConversationReply(workspaceId, id);
+      return { suggestion };
+    } catch (err) {
+      return reply.status(400).send({
+        error: err instanceof Error ? err.message : 'Не удалось сгенерировать ответ',
+      });
+    }
+  });
+
+  app.patch('/api/conversations/:id/ai', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const { id } = request.params as { id: string };
+    const { aiEnabled } = (request.body as { aiEnabled?: boolean | null }) || {};
+
+    const conversation = await prisma.conversation.findFirst({ where: { id, workspaceId } });
+    if (!conversation) return reply.status(404).send({ error: 'Чат не найден' });
+
+    const updated = await prisma.conversation.update({
+      where: { id: conversation.id },
+      data: { aiEnabled: aiEnabled === undefined ? null : aiEnabled },
+      include: {
+        contact: true,
+        account: { select: { id: true, label: true, channel: true, phone: true, status: true } },
+      },
+    });
+
+    return updated;
   });
 
   app.patch('/api/conversations/:id', { preHandler: requireAuth }, async (request, reply) => {
