@@ -38,7 +38,14 @@ export async function apiFetch<T>(path: string, options: RequestInit = {}): Prom
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const msg = typeof data?.error === 'string' ? data.error : 'Ошибка запроса к API';
+    let msg = 'Ошибка запроса к API';
+    if (typeof data?.error === 'string') {
+      msg = data.error;
+    } else if (data?.error?.fieldErrors) {
+      msg = Object.entries(data.error.fieldErrors)
+        .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : String(v)}`)
+        .join('; ');
+    }
     throw new Error(msg);
   }
   return data as T;

@@ -12,21 +12,21 @@ import {
 } from '../lib/ai';
 
 const updateAiSettingsSchema = z.object({
-  provider: z.string().min(1).max(64).optional(),
-  baseUrl: z.string().url().optional(),
+  provider: z.string().max(64).optional(),
+  baseUrl: z.string().max(500).optional(),
   apiKey: z.string().nullable().optional(),
-  model: z.string().min(1).max(128).optional(),
-  temperature: z.number().min(0).max(2).optional(),
-  maxTokens: z.number().int().min(50).max(4096).optional(),
-  assistantName: z.string().min(1).max(64).optional(),
+  model: z.string().max(128).optional(),
+  temperature: z.coerce.number().optional(),
+  maxTokens: z.coerce.number().optional(),
+  assistantName: z.string().max(64).optional(),
   assistantRole: z.string().max(128).optional(),
   companyName: z.string().max(128).optional(),
-  tone: z.enum(['friendly', 'formal', 'expert', 'concise']).optional(),
-  replyLength: z.enum(['short', 'medium', 'detailed']).optional(),
+  tone: z.string().max(32).optional(),
+  replyLength: z.string().max(32).optional(),
   useEmoji: z.boolean().optional(),
-  systemPrompt: z.string().max(8000).optional(),
-  knowledgeBase: z.string().max(30000).optional(),
-  forbiddenTopics: z.string().max(4000).optional(),
+  systemPrompt: z.string().max(12000).optional(),
+  knowledgeBase: z.string().max(50000).optional(),
+  forbiddenTopics: z.string().max(6000).optional(),
   examplePairs: z
     .array(
       z.object({
@@ -34,19 +34,24 @@ const updateAiSettingsSchema = z.object({
         assistant: z.string(),
       })
     )
-    .max(20)
+    .max(30)
     .optional(),
   autoReplyEnabled: z.boolean().optional(),
   autoReplyChannels: z.array(z.nativeEnum(ChannelType)).optional(),
-  replyDelayMinSec: z.number().int().min(1).max(120).optional(),
-  replyDelayMaxSec: z.number().int().min(1).max(300).optional(),
-  historyLimit: z.number().int().min(2).max(40).optional(),
+  replyDelayMinSec: z.coerce.number().optional(),
+  replyDelayMaxSec: z.coerce.number().optional(),
+  historyLimit: z.coerce.number().optional(),
   pauseOnHumanReply: z.boolean().optional(),
-  handoffKeywords: z.array(z.string()).max(50).optional(),
-  handoffPhrase: z.string().max(500).optional(),
+  handoffKeywords: z.array(z.string()).max(100).optional(),
+  handoffPhrase: z.string().max(1000).optional(),
   copilotEnabled: z.boolean().optional(),
   campaignRewritePrompt: z.string().max(4000).optional(),
 });
+
+function clamp(val: number, min: number, max: number): number {
+  if (!Number.isFinite(val)) return min;
+  return Math.max(min, Math.min(max, val));
+}
 
 export async function aiRoutes(app: FastifyInstance) {
   app.get('/api/ai/settings', { preHandler: requireAuth }, async (request) => {
@@ -63,7 +68,12 @@ export async function aiRoutes(app: FastifyInstance) {
     const { workspaceId } = request.auth!;
     const parsed = updateAiSettingsSchema.safeParse(request.body);
     if (!parsed.success) {
-      return reply.status(400).send({ error: parsed.error.flatten() });
+      const firstIssue = parsed.error.issues[0];
+      return reply.status(400).send({
+        error: firstIssue
+          ? `Ошибка в поле "${firstIssue.path.join('.')}": ${firstIssue.message}`
+          : 'Некорректные данные настроек AI',
+      });
     }
 
     const existing = await getOrCreateAiSettings(workspaceId);
@@ -80,16 +90,27 @@ export async function aiRoutes(app: FastifyInstance) {
       }
     }
 
+    const nextMinDelay =
+      data.replyDelayMinSec !== undefined
+        ? Math.round(clamp(data.replyDelayMinSec, 1, 120))
+        : existing.replyDelayMinSec;
+    const nextMaxDelay =
+      data.replyDelayMaxSec !== undefined
+        ? Math.max(nextMinDelay, Math.round(clamp(data.replyDelayMaxSec, 1, 300)))
+        : Math.max(nextMinDelay, existing.replyDelayMaxSec);
+
     const updated = await prisma.aiSettings.update({
       where: { id: existing.id },
       data: {
-        ...(data.provider !== undefined ? { provider: data.provider } : {}),
-        ...(data.baseUrl !== undefined ? { baseUrl: data.baseUrl.trim() } : {}),
+        ...(data.provider !== undefined && data.provider.trim() ? { provider: data.provider.trim() } : {}),
+        ...(data.baseUrl !== undefined && data.baseUrl.trim() ? { baseUrl: data.baseUrl.trim() } : {}),
         ...(nextApiKey !== undefined ? { apiKey: nextApiKey } : {}),
-        ...(data.model !== undefined ? { model: data.model.trim() } : {}),
-        ...(data.temperature !== undefined ? { temperature: data.temperature } : {}),
-        ...(data.maxTokens !== undefined ? { maxTokens: data.maxTokens } : {}),
-        ...(data.assistantName !== undefined ? { assistantName: data.assistantName.trim() } : {}),
+        ...(data.model !== undefined && data.model.trim() ? { model: data.model.trim() } : {}),
+        ...(data.temperature !== undefined ? { temperature: clamp(data.temperature, 0, 2) } : {}),
+        ...(data.maxTokens !== undefined ? { maxTokens: Math.round(clamp(data.maxTokens, 50, 4096)) } : {}),
+        ...(data.assistantName !== undefined && data.assistantName.trim()
+          ? { assistantName: data.assistantName.trim() }
+          : {}),
         ...(data.assistantRole !== undefined ? { assistantRole: data.assistantRole.trim() } : {}),
         ...(data.companyName !== undefined ? { companyName: data.companyName.trim() } : {}),
         ...(data.tone !== undefined ? { tone: data.tone } : {}),
@@ -101,11 +122,9 @@ export async function aiRoutes(app: FastifyInstance) {
         ...(data.examplePairs !== undefined ? { examplePairs: data.examplePairs } : {}),
         ...(data.autoReplyEnabled !== undefined ? { autoReplyEnabled: data.autoReplyEnabled } : {}),
         ...(data.autoReplyChannels !== undefined ? { autoReplyChannels: data.autoReplyChannels } : {}),
-        ...(data.replyDelayMinSec !== undefined ? { replyDelayMinSec: data.replyDelayMinSec } : {}),
-        ...(data.replyDelayMaxSec !== undefined
-          ? { replyDelayMaxSec: Math.max(data.replyDelayMinSec ?? existing.replyDelayMinSec, data.replyDelayMaxSec) }
-          : {}),
-        ...(data.historyLimit !== undefined ? { historyLimit: data.historyLimit } : {}),
+        replyDelayMinSec: nextMinDelay,
+        replyDelayMaxSec: nextMaxDelay,
+        ...(data.historyLimit !== undefined ? { historyLimit: Math.round(clamp(data.historyLimit, 2, 40)) } : {}),
         ...(data.pauseOnHumanReply !== undefined ? { pauseOnHumanReply: data.pauseOnHumanReply } : {}),
         ...(data.handoffKeywords !== undefined
           ? { handoffKeywords: data.handoffKeywords.map((s) => s.trim()).filter(Boolean) }
