@@ -382,6 +382,56 @@ class MaxManager:
             )
 
 
+    async def get_profile(self, cmd: dict):
+        account_id = cmd["accountId"]
+        workspace_id = cmd["workspaceId"]
+        state = self.sessions.get(account_id)
+        if not state or not state.client.is_connected:
+            await self.publish(
+                "profile.data",
+                account_id,
+                workspace_id,
+                {"error": "MAX сессия не подключена"},
+            )
+            return
+
+        try:
+            me = getattr(state.client, "me", None)
+            contact = getattr(me, "contact", None) if me else None
+            first_name = ""
+            last_name = ""
+            if contact:
+                names = getattr(contact, "names", None) or []
+                if names:
+                    n0 = names[0]
+                    first_name = getattr(n0, "first_name", None) or getattr(n0, "name", None) or ""
+                    last_name = getattr(n0, "last_name", None) or ""
+            bio = getattr(contact, "description", None) or "" if contact else ""
+            avatar_url = (
+                (getattr(contact, "base_url", None) or getattr(contact, "base_raw_url", None) or "")
+                if contact
+                else ""
+            )
+
+            await self.publish(
+                "profile.data",
+                account_id,
+                workspace_id,
+                {
+                    "firstName": str(first_name),
+                    "lastName": str(last_name),
+                    "bio": str(bio),
+                    "avatarUrl": str(avatar_url),
+                },
+            )
+        except Exception as exc:
+            await self.publish(
+                "profile.data",
+                account_id,
+                workspace_id,
+                {"error": str(exc)},
+            )
+
     async def update_profile(self, cmd: dict):
         account_id = cmd["accountId"]
         workspace_id = cmd["workspaceId"]
@@ -466,6 +516,8 @@ async def main():
                 asyncio.create_task(manager.check_contacts(cmd))
             elif cmd_type == "message.send":
                 asyncio.create_task(manager.send_message(cmd))
+            elif cmd_type == "profile.get":
+                asyncio.create_task(manager.get_profile(cmd))
             elif cmd_type == "profile.update":
                 asyncio.create_task(manager.update_profile(cmd))
         except Exception as exc:

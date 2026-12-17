@@ -156,6 +156,25 @@ export async function accountRoutes(app: FastifyInstance) {
     return updated;
   });
 
+  app.get('/api/accounts/:id/profile', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const { id } = request.params as { id: string };
+
+    const account = await prisma.channelAccount.findFirst({ where: { id, workspaceId } });
+    if (!account) return reply.status(404).send({ error: 'Аккаунт не найден' });
+    if (account.status !== AccountStatus.CONNECTED) {
+      return reply.status(400).send({ error: 'Аккаунт не подключён' });
+    }
+
+    await sendWorkerCommand(account.channel, {
+      type: 'profile.get',
+      accountId: account.id,
+      workspaceId,
+    });
+
+    return { ok: true, queued: true };
+  });
+
   app.post('/api/accounts/:id/profile', { preHandler: requireAuth }, async (request, reply) => {
     const { workspaceId } = request.auth!;
     const { id } = request.params as { id: string };

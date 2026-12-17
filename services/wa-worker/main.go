@@ -388,6 +388,47 @@ func (m *Manager) sendMessage(ctx context.Context, cmd WorkerCommand) {
 	})
 }
 
+func (m *Manager) getProfile(ctx context.Context, cmd WorkerCommand) {
+	m.mu.RLock()
+	entry, ok := m.sessions[cmd.AccountID]
+	m.mu.RUnlock()
+	if !ok || !entry.Client.IsConnected() || entry.Client.Store.ID == nil {
+		m.publish(ctx, WorkerEvent{
+			Type:        "profile.data",
+			AccountID:   cmd.AccountID,
+			WorkspaceID: cmd.WorkspaceID,
+			Payload:     map[string]interface{}{"error": "WhatsApp сессия не подключена"},
+		})
+		return
+	}
+
+	ownJID := entry.Client.Store.ID.ToNonAD()
+	firstName := entry.Client.Store.PushName
+	bio := ""
+	avatarURL := ""
+
+	if infoMap, err := entry.Client.GetUserInfo(ctx, []types.JID{ownJID}); err == nil {
+		if info, exists := infoMap[ownJID]; exists {
+			bio = info.Status
+		}
+	}
+	if pic, err := entry.Client.GetProfilePictureInfo(ctx, ownJID, nil); err == nil && pic != nil {
+		avatarURL = pic.URL
+	}
+
+	m.publish(ctx, WorkerEvent{
+		Type:        "profile.data",
+		AccountID:   cmd.AccountID,
+		WorkspaceID: cmd.WorkspaceID,
+		Payload: map[string]interface{}{
+			"firstName": firstName,
+			"lastName":  "",
+			"bio":       bio,
+			"avatarUrl": avatarURL,
+		},
+	})
+}
+
 func (m *Manager) updateProfile(ctx context.Context, cmd WorkerCommand) {
 	bio, _ := cmd.Payload["bio"].(string)
 	m.mu.RLock()
@@ -505,6 +546,8 @@ func main() {
 				go manager.checkContacts(ctx, cmd)
 			case "message.send":
 				go manager.sendMessage(ctx, cmd)
+			case "profile.get":
+				go manager.getProfile(ctx, cmd)
 			case "profile.update":
 				go manager.updateProfile(ctx, cmd)
 			}

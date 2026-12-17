@@ -74,9 +74,12 @@ export default function AccountsPage() {
 
   // Profile editor state per account
   const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+  const [loadingProfile, setLoadingProfile] = useState(false);
   const [profFirstName, setProfFirstName] = useState('');
   const [profLastName, setProfLastName] = useState('');
   const [profBio, setProfBio] = useState('');
+  const [profUsername, setProfUsername] = useState('');
+  const [currentAvatarUrl, setCurrentAvatarUrl] = useState('');
   const [profAvatar, setProfAvatar] = useState<string | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileFeedback, setProfileFeedback] = useState<
@@ -98,6 +101,30 @@ export default function AccountsPage() {
     const onUpdated = (updated: ChannelAccount) => {
       setAccounts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
     };
+    const onProfileData = (data: {
+      accountId: string;
+      firstName?: string;
+      lastName?: string;
+      bio?: string;
+      username?: string;
+      avatarUrl?: string;
+      error?: string | null;
+    }) => {
+      if (data.accountId !== editingProfileId) return;
+      setLoadingProfile(false);
+      if (data.error) {
+        setProfileFeedback((prev) => ({
+          ...prev,
+          [data.accountId]: { ok: false, text: data.error || 'Ошибка загрузки профиля' },
+        }));
+        return;
+      }
+      setProfFirstName(data.firstName || '');
+      setProfLastName(data.lastName || '');
+      setProfBio(data.bio || '');
+      setProfUsername(data.username || '');
+      setCurrentAvatarUrl(data.avatarUrl || '');
+    };
     const onProfileResult = (res: { accountId: string; ok: boolean; error?: string | null }) => {
       setSavingProfile(false);
       setProfileFeedback((prev) => ({
@@ -108,12 +135,14 @@ export default function AccountsPage() {
       }));
     };
     sock.on('account:updated', onUpdated);
+    sock.on('account:profile_data', onProfileData);
     sock.on('account:profile_result', onProfileResult);
     return () => {
       sock.off('account:updated', onUpdated);
+      sock.off('account:profile_data', onProfileData);
       sock.off('account:profile_result', onProfileResult);
     };
-  }, []);
+  }, [editingProfileId]);
 
   const runProxyTest = async (url: string, target: 'create' | 'edit') => {
     if (!url.trim()) return;
@@ -196,22 +225,34 @@ export default function AccountsPage() {
     }
   };
 
-  const openProfile = (acc: ChannelAccount) => {
+  const openProfile = async (acc: ChannelAccount) => {
     if (editingProfileId === acc.id) {
       setEditingProfileId(null);
       return;
     }
     setEditingSettingsId(null);
     setEditingProfileId(acc.id);
+    setLoadingProfile(true);
     setProfFirstName('');
     setProfLastName('');
     setProfBio('');
+    setProfUsername('');
+    setCurrentAvatarUrl('');
     setProfAvatar(null);
     setProfileFeedback((prev) => {
       const next = { ...prev };
       delete next[acc.id];
       return next;
     });
+    try {
+      await apiFetch(`/api/accounts/${acc.id}/profile`);
+    } catch (err) {
+      setLoadingProfile(false);
+      setProfileFeedback((prev) => ({
+        ...prev,
+        [acc.id]: { ok: false, text: err instanceof Error ? err.message : 'Ошибка загрузки профиля' },
+      }));
+    }
   };
 
   const handleAvatarFile = (file: File | undefined) => {
@@ -568,9 +609,44 @@ export default function AccountsPage() {
                 {/* Inline Profile Editor */}
                 {editingProfileId === acc.id && (
                   <div className="rounded-xl border border-indigo-500/30 bg-slate-900/70 p-4 space-y-3">
-                    <div className="text-xs font-semibold text-indigo-200">
-                      Редактирование профиля в {acc.channel}
+                    <div className="flex items-center justify-between">
+                      <div className="text-xs font-semibold text-indigo-200">
+                        Редактирование профиля в {acc.channel}
+                      </div>
+                      {loadingProfile && (
+                        <span className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                          <Loader2 className="h-3 w-3 animate-spin" /> Загружаем текущий профиль...
+                        </span>
+                      )}
                     </div>
+
+                    {/* Current profile summary */}
+                    {!loadingProfile && (currentAvatarUrl || profFirstName || profUsername) && (
+                      <div className="flex items-center gap-3 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+                        {profAvatar || currentAvatarUrl ? (
+                          <img
+                            src={profAvatar || currentAvatarUrl}
+                            alt="Аватар"
+                            className="h-11 w-11 rounded-full object-cover ring-1 ring-slate-700"
+                          />
+                        ) : (
+                          <div className="flex h-11 w-11 items-center justify-center rounded-full bg-slate-800 text-xs font-bold text-slate-300">
+                            {(profFirstName || acc.label).slice(0, 2).toUpperCase()}
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-medium text-white">
+                            {[profFirstName, profLastName].filter(Boolean).join(' ') || 'Без имени'}
+                            {profUsername && (
+                              <span className="ml-1.5 text-sky-400">@{profUsername}</span>
+                            )}
+                          </div>
+                          <div className="truncate text-[11px] text-slate-400">
+                            {profBio || 'Описание / статус не заданы'}
+                          </div>
+                        </div>
+                      </div>
+                    )}
 
                     {acc.channel !== 'WHATSAPP' ? (
                       <>
@@ -607,11 +683,13 @@ export default function AccountsPage() {
                           />
                         </div>
                         <div>
-                          <label className="mb-1 block text-[11px] text-slate-400">Аватарка</label>
+                          <label className="mb-1 block text-[11px] text-slate-400">
+                            Новая аватарка
+                          </label>
                           <div className="flex items-center gap-3">
-                            {profAvatar && (
+                            {(profAvatar || currentAvatarUrl) && (
                               <img
-                                src={profAvatar}
+                                src={profAvatar || currentAvatarUrl}
                                 alt="Preview"
                                 className="h-10 w-10 rounded-full object-cover ring-1 ring-slate-700"
                               />

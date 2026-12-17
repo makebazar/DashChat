@@ -15,6 +15,7 @@ from telethon.errors import FloodWaitError, SessionPasswordNeededError
 from telethon.tl.functions.account import UpdateProfileRequest
 from telethon.tl.functions.contacts import DeleteContactsRequest, ImportContactsRequest
 from telethon.tl.functions.photos import UploadProfilePhotoRequest
+from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import InputPhoneContact
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
@@ -437,6 +438,56 @@ class TelegramManager:
             )
 
 
+    async def get_profile(self, cmd: dict):
+        account_id = cmd["accountId"]
+        workspace_id = cmd["workspaceId"]
+        state = self.sessions.get(account_id)
+        if not state or not state.client.is_connected():
+            await self.publish(
+                "profile.data",
+                account_id,
+                workspace_id,
+                {"error": "Telegram сессия не подключена"},
+            )
+            return
+
+        try:
+            me = await state.client.get_me()
+            bio = ""
+            try:
+                full = await state.client(GetFullUserRequest(me))
+                bio = getattr(getattr(full, "full_user", None), "about", None) or ""
+            except Exception:
+                pass
+
+            avatar_url = ""
+            try:
+                raw_photo = await state.client.download_profile_photo(me, file=bytes)
+                if raw_photo:
+                    avatar_url = "data:image/jpeg;base64," + base64.b64encode(raw_photo).decode("ascii")
+            except Exception:
+                pass
+
+            await self.publish(
+                "profile.data",
+                account_id,
+                workspace_id,
+                {
+                    "firstName": getattr(me, "first_name", "") or "",
+                    "lastName": getattr(me, "last_name", "") or "",
+                    "bio": bio,
+                    "username": getattr(me, "username", "") or "",
+                    "avatarUrl": avatar_url,
+                },
+            )
+        except Exception as exc:
+            await self.publish(
+                "profile.data",
+                account_id,
+                workspace_id,
+                {"error": str(exc)},
+            )
+
     async def update_profile(self, cmd: dict):
         account_id = cmd["accountId"]
         workspace_id = cmd["workspaceId"]
@@ -524,6 +575,8 @@ async def main():
                 asyncio.create_task(manager.check_contacts(cmd))
             elif cmd_type == "message.send":
                 asyncio.create_task(manager.send_message(cmd))
+            elif cmd_type == "profile.get":
+                asyncio.create_task(manager.get_profile(cmd))
             elif cmd_type == "profile.update":
                 asyncio.create_task(manager.update_profile(cmd))
         except Exception as exc:

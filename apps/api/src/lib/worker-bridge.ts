@@ -12,6 +12,7 @@ export interface WorkerCommand {
     | 'session.submit_password'
     | 'contacts.check'
     | 'message.send'
+    | 'profile.get'
     | 'profile.update';
   accountId: string;
   workspaceId: string;
@@ -25,6 +26,7 @@ export interface WorkerEvent {
     | 'contacts.check_result'
     | 'message.incoming'
     | 'message.ack'
+    | 'profile.data'
     | 'profile.updated';
   channel: ChannelType;
   accountId: string;
@@ -281,6 +283,19 @@ async function handleWorkerEvent(evt: WorkerEvent) {
           }
         }
       }
+      break;
+    }
+
+    case 'profile.data': {
+      emitToWorkspace(workspaceId, 'account:profile_data', {
+        accountId,
+        firstName: payload.firstName ? String(payload.firstName) : '',
+        lastName: payload.lastName ? String(payload.lastName) : '',
+        bio: payload.bio ? String(payload.bio) : '',
+        username: payload.username ? String(payload.username) : '',
+        avatarUrl: payload.avatarUrl ? String(payload.avatarUrl) : '',
+        error: payload.error ? String(payload.error) : null,
+      });
       break;
     }
 
