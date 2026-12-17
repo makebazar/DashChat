@@ -175,7 +175,8 @@ export async function contactRoutes(app: FastifyInstance) {
   app.patch('/api/contacts/:id', { preHandler: requireAuth }, async (request, reply) => {
     const { workspaceId } = request.auth!;
     const { id } = request.params as { id: string };
-    const body = (request.body as { name?: string; tags?: string[]; notes?: string }) || {};
+    const body =
+      (request.body as { name?: string; tags?: string[]; notes?: string; aiMemory?: string[] }) || {};
 
     const existing = await prisma.contact.findFirst({ where: { id, workspaceId } });
     if (!existing) return reply.status(404).send({ error: 'Контакт не найден' });
@@ -186,6 +187,9 @@ export async function contactRoutes(app: FastifyInstance) {
         ...(body.name !== undefined ? { name: body.name.trim() || null } : {}),
         ...(body.tags !== undefined ? { tags: body.tags.map((t) => t.trim()).filter(Boolean) } : {}),
         ...(body.notes !== undefined ? { notes: body.notes } : {}),
+        ...(body.aiMemory !== undefined
+          ? { aiMemory: body.aiMemory.map((f) => f.trim()).filter(Boolean).slice(0, 30) }
+          : {}),
       },
     });
 

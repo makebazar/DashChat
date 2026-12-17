@@ -30,6 +30,7 @@ interface Contact {
   name: string | null;
   tags: string[];
   notes: string | null;
+  aiMemory?: string[];
   hasWhatsApp: boolean | null;
   hasTelegram: boolean | null;
   hasMax: boolean | null;
@@ -140,7 +141,9 @@ export default function InboxPage() {
   const [crmName, setCrmName] = useState('');
   const [crmNotes, setCrmNotes] = useState('');
   const [crmTags, setCrmTags] = useState<string[]>([]);
+  const [crmMemory, setCrmMemory] = useState<string[]>([]);
   const [newTagInput, setNewTagInput] = useState('');
+  const [newMemoryInput, setNewMemoryInput] = useState('');
   const [savingCrm, setSavingCrm] = useState(false);
   const [crmSavedMsg, setCrmSavedMsg] = useState('');
 
@@ -195,9 +198,10 @@ export default function InboxPage() {
       setCrmName(selected.contact.name || '');
       setCrmNotes(selected.contact.notes || '');
       setCrmTags(selected.contact.tags || []);
+      setCrmMemory(selected.contact.aiMemory || []);
       setCrmSavedMsg('');
     }
-  }, [selected?.id]);
+  }, [selected?.id, selected?.contact.aiMemory]);
 
   useEffect(() => {
     const sock = getSocket();
@@ -402,6 +406,7 @@ export default function InboxPage() {
           name: crmName,
           notes: crmNotes,
           tags: crmTags,
+          aiMemory: crmMemory,
         }),
       });
       setConversations((prev) =>
@@ -420,6 +425,14 @@ export default function InboxPage() {
       setCrmTags((prev) => [...prev, t]);
     }
     setNewTagInput('');
+  };
+
+  const addMemoryFact = () => {
+    const f = newMemoryInput.trim();
+    if (f && !crmMemory.includes(f)) {
+      setCrmMemory((prev) => [...prev, f]);
+    }
+    setNewMemoryInput('');
   };
 
   return (
@@ -922,6 +935,57 @@ export default function InboxPage() {
                 <button
                   type="button"
                   onClick={addTag}
+                  className="rounded-lg bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700"
+                >
+                  +
+                </button>
+              </div>
+            </div>
+
+            {/* AI Memory about client */}
+            <div>
+              <div className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-emerald-300">
+                <Sparkles className="h-3.5 w-3.5" /> Память AI о клиенте
+              </div>
+              {crmMemory.length === 0 ? (
+                <div className="mb-2 rounded-lg border border-dashed border-slate-800 p-2.5 text-[11px] text-slate-500">
+                  AI автоматически сохранит сюда факты из диалога (авто, услуга, дата и т.д.).
+                </div>
+              ) : (
+                <ul className="mb-2 space-y-1.5">
+                  {crmMemory.map((fact, i) => (
+                    <li
+                      key={i}
+                      className="flex items-start justify-between gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-2.5 py-1.5 text-xs text-slate-200"
+                    >
+                      <span>{fact}</span>
+                      <button
+                        type="button"
+                        onClick={() => setCrmMemory((prev) => prev.filter((_, idx) => idx !== i))}
+                        className="shrink-0 text-slate-500 hover:text-rose-400"
+                      >
+                        ×
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="flex gap-1.5">
+                <input
+                  value={newMemoryInput}
+                  onChange={(e) => setNewMemoryInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      addMemoryFact();
+                    }
+                  }}
+                  placeholder="Добавить факт вручную..."
+                  className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-white"
+                />
+                <button
+                  type="button"
+                  onClick={addMemoryFact}
                   className="rounded-lg bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700"
                 >
                   +

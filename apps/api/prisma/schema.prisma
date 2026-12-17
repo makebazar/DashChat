@@ -110,6 +110,8 @@ model AiSettings {
   escalationEnabled      Boolean       @default(true)
   escalationTopics       String        @default("свободное время записи, индивидуальная скидка, нестандартные работы или то, чего нет в базе знаний")
   escalationClientPhrase String        @default("Секунду, уточню информацию и сразу вернусь к вам!")
+  memoryEnabled          Boolean       @default(true)
+  memoryInstructions     String        @default("Запоминай: имя клиента, марку и модель авто (или товар), интересующую услугу, желаемую дату/время записи, бюджет, город и любые важные договорённости.")
   copilotEnabled         Boolean       @default(true)
   campaignRewritePrompt  String        @default("Перефразируй сообщение естественно и дружелюбно, сохранив смысл, цифры и ссылки. Не добавляй лишней воды. Верни только готовый текст сообщения.")
   createdAt              DateTime      @default(now())
@@ -197,6 +199,7 @@ model Contact {
   tgUsername  String?
   maxUserId   String?
   notes       String?
+  aiMemory    String[]  @default([])
   checkedAt   DateTime?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt

@@ -47,6 +47,8 @@ const updateAiSettingsSchema = z.object({
   escalationEnabled: z.boolean().optional(),
   escalationTopics: z.string().max(4000).optional(),
   escalationClientPhrase: z.string().max(1000).optional(),
+  memoryEnabled: z.boolean().optional(),
+  memoryInstructions: z.string().max(4000).optional(),
   copilotEnabled: z.boolean().optional(),
   campaignRewritePrompt: z.string().max(8000).optional(),
 });
@@ -138,6 +140,8 @@ export async function aiRoutes(app: FastifyInstance) {
         ...(data.escalationClientPhrase !== undefined
           ? { escalationClientPhrase: data.escalationClientPhrase }
           : {}),
+        ...(data.memoryEnabled !== undefined ? { memoryEnabled: data.memoryEnabled } : {}),
+        ...(data.memoryInstructions !== undefined ? { memoryInstructions: data.memoryInstructions } : {}),
         ...(data.copilotEnabled !== undefined ? { copilotEnabled: data.copilotEnabled } : {}),
         ...(data.campaignRewritePrompt !== undefined ? { campaignRewritePrompt: data.campaignRewritePrompt } : {}),
       },

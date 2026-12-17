@@ -51,6 +51,8 @@ interface AiSettings {
   escalationEnabled: boolean;
   escalationTopics: string;
   escalationClientPhrase: string;
+  memoryEnabled: boolean;
+  memoryInstructions: string;
   copilotEnabled: boolean;
   campaignRewritePrompt: string;
 }
@@ -726,6 +728,42 @@ export default function AiSettingsPage() {
                       className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
                     />
                   </div>
+                </div>
+              )}
+            </div>
+
+            {/* Client Memory (Auto-CRM) */}
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-sm font-medium text-emerald-200">
+                    Память о клиенте (авто-заполнение CRM)
+                  </div>
+                  <div className="text-xs text-slate-400">
+                    AI сама запоминает важные факты из переписки, сохраняет их в карточке клиента и помнит в будущих
+                    диалогах (даже в других мессенджерах).
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.memoryEnabled}
+                  onChange={(e) => update('memoryEnabled', e.target.checked)}
+                  className="h-4 w-4 accent-emerald-500"
+                />
+              </div>
+
+              {settings.memoryEnabled && (
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">
+                    Что именно AI должна запоминать о клиенте
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={settings.memoryInstructions}
+                    onChange={(e) => update('memoryInstructions', e.target.value)}
+                    placeholder="Запоминай: имя клиента, марку и модель авто, интересующую услугу, желаемую дату/время записи, бюджет и договорённости."
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 p-2.5 text-xs text-white outline-none focus:border-emerald-500"
+                  />
                 </div>
               )}
             </div>

@@ -35,7 +35,13 @@ export async function getOrCreateAiSettings(workspaceId: string): Promise<AiSett
 
 export function buildSystemPrompt(
   settings: AiSettings,
-  contact?: { name?: string | null; phone?: string | null; tags?: string[]; notes?: string | null },
+  contact?: {
+    name?: string | null;
+    phone?: string | null;
+    tags?: string[];
+    notes?: string | null;
+    aiMemory?: string[];
+  },
   options?: { allowEscalation?: boolean }
 ): string {
   const parts: string[] = [];
@@ -98,6 +104,11 @@ export function buildSystemPrompt(
     ].filter(Boolean);
     if (info.length > 0) {
       parts.push(`\nДанные о текущем клиенте:\n${info.join('\n')}`);
+    }
+    if (contact.aiMemory && contact.aiMemory.length > 0) {
+      parts.push(
+        `\nСохранённая память о текущем клиенте (используй эти факты в диалоге естественно):\n- ${contact.aiMemory.join('\n- ')}`
+      );
     }
   }
 
@@ -320,7 +331,18 @@ export async function triggerAutoReplyIfEnabled(
 ) {
   try {
     const settings = await prisma.aiSettings.findUnique({ where: { workspaceId } });
-    if (!settings || !settings.autoReplyEnabled || !settings.apiKey?.trim()) {
+    if (!settings || !settings.apiKey?.trim()) {
+      return;
+    }
+
+    // Extract and save client memory in background whenever memoryEnabled is true
+    if (settings.memoryEnabled) {
+      extractClientMemory(workspaceId, conversationId).catch((err) =>
+        console.error('[ai] extractClientMemory error:', err)
+      );
+    }
+
+    if (!settings.autoReplyEnabled) {
       return;
     }
 
@@ -503,6 +525,78 @@ export async function resolveEscalationWithAi(
   })();
 
   return updated;
+}
+
+export async function extractClientMemory(workspaceId: string, conversationId: string) {
+  const settings = await prisma.aiSettings.findUnique({ where: { workspaceId } });
+  if (!settings || !settings.memoryEnabled || !settings.apiKey?.trim()) return;
+
+  const conversation = await prisma.conversation.findFirst({
+    where: { id: conversationId, workspaceId },
+    include: { contact: true },
+  });
+  if (!conversation) return;
+
+  const recent = await prisma.message.findMany({
+    where: { conversationId: conversation.id },
+    orderBy: { createdAt: 'desc' },
+    take: 6,
+  });
+  recent.reverse();
+  if (recent.length === 0) return;
+
+  const dialogText = recent
+    .map((m) => `${m.direction === MessageDirection.INCOMING ? 'Клиент' : 'Менеджер'}: ${m.body}`)
+    .join('\n');
+
+  const existingMemory = conversation.contact.aiMemory || [];
+
+  const { content } = await callLlm(
+    {
+      baseUrl: settings.baseUrl,
+      apiKey: settings.apiKey,
+      model: settings.model,
+      temperature: 0.1,
+      maxTokens: 1024,
+    },
+    [
+      {
+        role: 'system',
+        content:
+          `Ты модуль памяти CRM. Извлекай и обновляй только реальные факты о клиенте из переписки.\n` +
+          `Что нужно запоминать: ${settings.memoryInstructions}\n` +
+          `Текущая память о клиенте: ${JSON.stringify(existingMemory)}\n` +
+          `Верни ТОЛЬКО валидный JSON без пояснений и markdown-обёрток в формате:\n` +
+          `{"name": "Имя клиента или null", "facts": ["краткий факт 1", "краткий факт 2"]}\n` +
+          `Правила: сохраняй старые актуальные факты, обновляй изменившиеся, не добавляй воду и домыслы, максимум 15 коротких фактов.`,
+      },
+      { role: 'user', content: dialogText },
+    ]
+  );
+
+  const jsonMatch = content.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) return;
+
+  const parsed = JSON.parse(jsonMatch[0]) as { name?: string | null; facts?: unknown };
+  const nextFacts = Array.isArray(parsed.facts)
+    ? parsed.facts
+        .filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+        .map((f) => f.trim())
+        .slice(0, 15)
+    : existingMemory;
+
+  const extractedName =
+    typeof parsed.name === 'string' && parsed.name.trim().length > 1 ? parsed.name.trim() : null;
+
+  const updatedContact = await prisma.contact.update({
+    where: { id: conversation.contact.id },
+    data: {
+      aiMemory: nextFacts,
+      ...(!conversation.contact.name && extractedName ? { name: extractedName } : {}),
+    },
+  });
+
+  emitToWorkspace(workspaceId, 'contact:updated', updatedContact);
 }
 
 async function sendAiMessage(
