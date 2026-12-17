@@ -11,7 +11,8 @@ export interface WorkerCommand {
     | 'session.submit_code'
     | 'session.submit_password'
     | 'contacts.check'
-    | 'message.send';
+    | 'message.send'
+    | 'profile.update';
   accountId: string;
   workspaceId: string;
   payload?: Record<string, unknown>;
@@ -23,7 +24,8 @@ export interface WorkerEvent {
     | 'session.status'
     | 'contacts.check_result'
     | 'message.incoming'
-    | 'message.ack';
+    | 'message.ack'
+    | 'profile.updated';
   channel: ChannelType;
   accountId: string;
   workspaceId: string;
@@ -279,6 +281,15 @@ async function handleWorkerEvent(evt: WorkerEvent) {
           }
         }
       }
+      break;
+    }
+
+    case 'profile.updated': {
+      emitToWorkspace(workspaceId, 'account:profile_result', {
+        accountId,
+        ok: Boolean(payload.ok),
+        error: payload.error ? String(payload.error) : null,
+      });
       break;
     }
   }

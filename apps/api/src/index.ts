@@ -14,7 +14,7 @@ const PORT = Number(process.env.PORT || 4000);
 const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
 
 async function main() {
-  const app = Fastify({ logger: true });
+  const app = Fastify({ logger: true, bodyLimit: 5 * 1024 * 1024 });
 
   app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
     const raw = typeof body === 'string' ? body.trim() : '';

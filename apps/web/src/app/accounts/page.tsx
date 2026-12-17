@@ -2,7 +2,19 @@
 
 import { useEffect, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
-import { Plus, Power, PowerOff, Trash2, Shield } from 'lucide-react';
+import {
+  Plus,
+  Power,
+  PowerOff,
+  Trash2,
+  Shield,
+  Settings,
+  UserCog,
+  CheckCircle2,
+  XCircle,
+  Loader2,
+  Upload,
+} from 'lucide-react';
 import { AppShell } from '@/components/AppShell';
 import { apiFetch, getSocket } from '@/lib/api';
 
@@ -26,6 +38,15 @@ interface ChannelAccount {
   lastError: string | null;
 }
 
+interface ProxyTestResult {
+  ok: boolean;
+  ip?: string;
+  country?: string;
+  city?: string;
+  latencyMs?: number;
+  error?: string;
+}
+
 export default function AccountsPage() {
   const [accounts, setAccounts] = useState<ChannelAccount[]>([]);
   const [showCreate, setShowCreate] = useState(false);
@@ -34,8 +55,33 @@ export default function AccountsPage() {
   const [phone, setPhone] = useState('');
   const [proxyUrl, setProxyUrl] = useState('');
   const [dailyLimit, setDailyLimit] = useState(200);
+  const [createProxyTest, setCreateProxyTest] = useState<ProxyTestResult | null>(null);
+  const [testingCreateProxy, setTestingCreateProxy] = useState(false);
+
   const [codeInputs, setCodeInputs] = useState<Record<string, string>>({});
   const [passInputs, setPassInputs] = useState<Record<string, string>>({});
+
+  // Settings panel state per account
+  const [editingSettingsId, setEditingSettingsId] = useState<string | null>(null);
+  const [editLabel, setEditLabel] = useState('');
+  const [editPhone, setEditPhone] = useState('');
+  const [editProxy, setEditProxy] = useState('');
+  const [editLimit, setEditLimit] = useState(200);
+  const [editReconnect, setEditReconnect] = useState(true);
+  const [editProxyTest, setEditProxyTest] = useState<ProxyTestResult | null>(null);
+  const [testingEditProxy, setTestingEditProxy] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
+
+  // Profile editor state per account
+  const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+  const [profFirstName, setProfFirstName] = useState('');
+  const [profLastName, setProfLastName] = useState('');
+  const [profBio, setProfBio] = useState('');
+  const [profAvatar, setProfAvatar] = useState<string | null>(null);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileFeedback, setProfileFeedback] = useState<
+    Record<string, { ok: boolean; text: string }>
+  >({});
 
   const load = async () => {
     const list = await apiFetch<ChannelAccount[]>('/api/accounts');
@@ -52,11 +98,48 @@ export default function AccountsPage() {
     const onUpdated = (updated: ChannelAccount) => {
       setAccounts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
     };
+    const onProfileResult = (res: { accountId: string; ok: boolean; error?: string | null }) => {
+      setSavingProfile(false);
+      setProfileFeedback((prev) => ({
+        ...prev,
+        [res.accountId]: res.ok
+          ? { ok: true, text: 'Профиль успешно обновлён!' }
+          : { ok: false, text: res.error || 'Не удалось обновить профиль' },
+      }));
+    };
     sock.on('account:updated', onUpdated);
+    sock.on('account:profile_result', onProfileResult);
     return () => {
       sock.off('account:updated', onUpdated);
+      sock.off('account:profile_result', onProfileResult);
     };
   }, []);
+
+  const runProxyTest = async (url: string, target: 'create' | 'edit') => {
+    if (!url.trim()) return;
+    if (target === 'create') {
+      setTestingCreateProxy(true);
+      setCreateProxyTest(null);
+    } else {
+      setTestingEditProxy(true);
+      setEditProxyTest(null);
+    }
+    try {
+      const res = await apiFetch<ProxyTestResult>('/api/accounts/test-proxy', {
+        method: 'POST',
+        body: JSON.stringify({ proxyUrl: url.trim() }),
+      });
+      if (target === 'create') setCreateProxyTest(res);
+      else setEditProxyTest(res);
+    } catch (err) {
+      const fail = { ok: false, error: err instanceof Error ? err.message : 'Ошибка проверки' };
+      if (target === 'create') setCreateProxyTest(fail);
+      else setEditProxyTest(fail);
+    } finally {
+      if (target === 'create') setTestingCreateProxy(false);
+      else setTestingEditProxy(false);
+    }
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -74,7 +157,101 @@ export default function AccountsPage() {
     setLabel('');
     setPhone('');
     setProxyUrl('');
+    setCreateProxyTest(null);
     setShowCreate(false);
+  };
+
+  const openSettings = (acc: ChannelAccount) => {
+    if (editingSettingsId === acc.id) {
+      setEditingSettingsId(null);
+      return;
+    }
+    setEditingProfileId(null);
+    setEditingSettingsId(acc.id);
+    setEditLabel(acc.label);
+    setEditPhone(acc.phone || '');
+    setEditProxy(acc.proxyUrl || '');
+    setEditLimit(acc.dailyLimit);
+    setEditReconnect(acc.status === 'CONNECTED' || acc.status === 'ERROR');
+    setEditProxyTest(null);
+  };
+
+  const handleSaveSettings = async (acc: ChannelAccount) => {
+    setSavingSettings(true);
+    try {
+      const updated = await apiFetch<ChannelAccount>(`/api/accounts/${acc.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          label: editLabel,
+          phone: editPhone.trim() || null,
+          proxyUrl: editProxy.trim() || null,
+          dailyLimit: Number(editLimit),
+          reconnect: editReconnect,
+        }),
+      });
+      setAccounts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+      setEditingSettingsId(null);
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const openProfile = (acc: ChannelAccount) => {
+    if (editingProfileId === acc.id) {
+      setEditingProfileId(null);
+      return;
+    }
+    setEditingSettingsId(null);
+    setEditingProfileId(acc.id);
+    setProfFirstName('');
+    setProfLastName('');
+    setProfBio('');
+    setProfAvatar(null);
+    setProfileFeedback((prev) => {
+      const next = { ...prev };
+      delete next[acc.id];
+      return next;
+    });
+  };
+
+  const handleAvatarFile = (file: File | undefined) => {
+    if (!file) return;
+    if (file.size > 2.5 * 1024 * 1024) {
+      alert('Файл слишком большой (максимум 2.5 МБ)');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setProfAvatar(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleSaveProfile = async (acc: ChannelAccount) => {
+    setSavingProfile(true);
+    setProfileFeedback((prev) => ({
+      ...prev,
+      [acc.id]: { ok: true, text: 'Отправляем изменения в мессенджер...' },
+    }));
+    try {
+      await apiFetch(`/api/accounts/${acc.id}/profile`, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(profFirstName.trim() ? { firstName: profFirstName.trim() } : {}),
+          ...(profLastName.trim() ? { lastName: profLastName.trim() } : {}),
+          ...(profBio.trim() ? { bio: profBio.trim() } : {}),
+          ...(profAvatar ? { avatarBase64: profAvatar } : {}),
+        }),
+      });
+    } catch (err) {
+      setSavingProfile(false);
+      setProfileFeedback((prev) => ({
+        ...prev,
+        [acc.id]: { ok: false, text: err instanceof Error ? err.message : 'Ошибка запроса' },
+      }));
+    }
   };
 
   const handleConnect = async (acc: ChannelAccount) => {
@@ -117,6 +294,27 @@ export default function AccountsPage() {
     setAccounts((prev) => prev.filter((a) => a.id !== id));
   };
 
+  const renderProxyTestBadge = (res: ProxyTestResult | null) => {
+    if (!res) return null;
+    if (res.ok) {
+      return (
+        <div className="mt-1.5 flex items-center gap-1.5 text-xs text-emerald-300">
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+          <span>
+            Работает · {res.ip} ({res.country || '?'}
+            {res.city ? `, ${res.city}` : ''}) · {res.latencyMs} мс
+          </span>
+        </div>
+      );
+    }
+    return (
+      <div className="mt-1.5 flex items-center gap-1.5 text-xs text-rose-300">
+        <XCircle className="h-3.5 w-3.5 shrink-0" />
+        <span className="truncate">{res.error || 'Прокси не отвечает'}</span>
+      </div>
+    );
+  };
+
   return (
     <AppShell>
       <div className="flex h-full flex-col overflow-auto p-6">
@@ -124,7 +322,7 @@ export default function AccountsPage() {
           <div>
             <h1 className="text-xl font-semibold text-white">Рабочие аккаунты (WhatsApp, Telegram, MAX)</h1>
             <p className="text-xs text-slate-400">
-              Подключите рабочие номера с индивидуальными прокси и дневными лимитами
+              Подключение, настройка и проверка прокси, редактирование профиля прямо из панели
             </p>
           </div>
           <button
@@ -180,12 +378,26 @@ export default function AccountsPage() {
               </div>
               <div>
                 <label className="mb-1 block text-xs text-slate-400">Прокси (опционально)</label>
-                <input
-                  value={proxyUrl}
-                  onChange={(e) => setProxyUrl(e.target.value)}
-                  placeholder="socks5://user:pass@ip:port"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-sm text-white"
-                />
+                <div className="flex gap-1.5">
+                  <input
+                    value={proxyUrl}
+                    onChange={(e) => {
+                      setProxyUrl(e.target.value);
+                      setCreateProxyTest(null);
+                    }}
+                    placeholder="socks5://user:pass@ip:port"
+                    className="flex-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={testingCreateProxy || !proxyUrl.trim()}
+                    onClick={() => runProxyTest(proxyUrl, 'create')}
+                    className="rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                  >
+                    {testingCreateProxy ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Тест'}
+                  </button>
+                </div>
+                {renderProxyTestBadge(createProxyTest)}
               </div>
               <div>
                 <label className="mb-1 block text-xs text-slate-400">Дневной лимит сообщений</label>
@@ -217,133 +429,354 @@ export default function AccountsPage() {
             </div>
           )}
 
-          {accounts.map((acc) => (
-            <div
-              key={acc.id}
-              className="rounded-2xl border border-slate-800/80 bg-[#0d1321] p-5 space-y-4"
-            >
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`rounded px-2 py-0.5 text-[11px] font-bold ${
-                        acc.channel === 'WHATSAPP'
-                          ? 'bg-emerald-500/20 text-emerald-300'
-                          : acc.channel === 'TELEGRAM'
-                            ? 'bg-sky-500/20 text-sky-300'
-                            : 'bg-purple-500/20 text-purple-300'
-                      }`}
-                    >
-                      {acc.channel}
-                    </span>
-                    <h2 className="text-base font-semibold text-white">{acc.label}</h2>
-                  </div>
-                  <div className="mt-1 text-xs text-slate-400">
-                    {acc.phone || 'Номер определится после подключения'} · Лимит: {acc.sentToday}/
-                    {acc.dailyLimit} сегодня
-                  </div>
-                  {acc.proxyUrl && (
-                    <div className="mt-1 flex items-center gap-1 text-[11px] text-slate-500">
-                      <Shield className="h-3 w-3" /> Прокси подключён
+          {accounts.map((acc) => {
+            const feedback = profileFeedback[acc.id];
+            return (
+              <div
+                key={acc.id}
+                className="rounded-2xl border border-slate-800/80 bg-[#0d1321] p-5 space-y-4"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`rounded px-2 py-0.5 text-[11px] font-bold ${
+                          acc.channel === 'WHATSAPP'
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : acc.channel === 'TELEGRAM'
+                              ? 'bg-sky-500/20 text-sky-300'
+                              : 'bg-purple-500/20 text-purple-300'
+                        }`}
+                      >
+                        {acc.channel}
+                      </span>
+                      <h2 className="text-base font-semibold text-white">{acc.label}</h2>
                     </div>
-                  )}
-                </div>
+                    <div className="mt-1 text-xs text-slate-400">
+                      {acc.phone || 'Номер определится после подключения'} · Лимит: {acc.sentToday}/
+                      {acc.dailyLimit} сегодня
+                    </div>
+                    <div className="mt-1 flex items-center gap-1 text-[11px] text-slate-500">
+                      <Shield className="h-3 w-3" />
+                      {acc.proxyUrl ? `Прокси: ${acc.proxyUrl}` : 'Без прокси (прямое подключение)'}
+                    </div>
+                  </div>
 
-                <span
-                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                    acc.status === 'CONNECTED'
-                      ? 'bg-emerald-500/20 text-emerald-300'
-                      : acc.status === 'ERROR'
-                        ? 'bg-rose-500/20 text-rose-300'
-                        : 'bg-amber-500/20 text-amber-300'
-                  }`}
-                >
-                  {acc.status}
-                </span>
-              </div>
-
-              {acc.lastError && (
-                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
-                  {acc.lastError}
-                </div>
-              )}
-
-              {/* Live QR code for WhatsApp, Telegram & MAX */}
-              {acc.status === 'QR_READY' && acc.lastQr && (
-                <div className="flex flex-col items-center rounded-xl bg-white p-4">
-                  <QRCodeSVG value={acc.lastQr} size={200} />
-                  <p className="mt-2 text-center text-xs font-medium text-slate-700">
-                    {acc.channel === 'TELEGRAM'
-                      ? 'Отсканируйте в Telegram → Настройки → Устройства → Подключить устройство'
-                      : acc.channel === 'MAX'
-                        ? 'Отсканируйте в MAX → Настройки → Устройства → Подключить устройство'
-                        : 'Отсканируйте в WhatsApp → Связанные устройства'}
-                  </p>
-                </div>
-              )}
-
-              {/* Telegram SMS / App Code input */}
-              {acc.status === 'CODE_REQUIRED' && (
-                <div className="flex gap-2">
-                  <input
-                    value={codeInputs[acc.id] || ''}
-                    onChange={(e) => setCodeInputs((p) => ({ ...p, [acc.id]: e.target.value }))}
-                    placeholder="Код из Telegram (например 12345)"
-                    className="flex-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
-                  />
-                  <button
-                    onClick={() => handleSubmitCode(acc.id)}
-                    className="rounded-xl bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500"
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                      acc.status === 'CONNECTED'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : acc.status === 'ERROR'
+                          ? 'bg-rose-500/20 text-rose-300'
+                          : 'bg-amber-500/20 text-amber-300'
+                    }`}
                   >
-                    Подтвердить
-                  </button>
+                    {acc.status}
+                  </span>
                 </div>
-              )}
 
-              {/* Telegram 2FA Password input */}
-              {acc.status === 'PASSWORD_REQUIRED' && (
-                <div className="flex gap-2">
-                  <input
-                    type="password"
-                    value={passInputs[acc.id] || ''}
-                    onChange={(e) => setPassInputs((p) => ({ ...p, [acc.id]: e.target.value }))}
-                    placeholder="Облачный пароль 2FA"
-                    className="flex-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
-                  />
-                  <button
-                    onClick={() => handleSubmitPassword(acc.id)}
-                    className="rounded-xl bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500"
-                  >
-                    Войти
-                  </button>
-                </div>
-              )}
-
-              <div className="flex items-center justify-end gap-2 pt-1">
-                {acc.status !== 'CONNECTED' ? (
-                  <button
-                    onClick={() => handleConnect(acc)}
-                    className="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-500"
-                  >
-                    <Power className="h-3.5 w-3.5" /> Подключить
-                  </button>
-                ) : (
-                  <button
-                    onClick={() => handleDisconnect(acc.id)}
-                    className="flex items-center gap-1.5 rounded-xl bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
-                  >
-                    <PowerOff className="h-3.5 w-3.5" /> Отключить
-                  </button>
+                {acc.lastError && (
+                  <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                    {acc.lastError}
+                  </div>
                 )}
-                <button
-                  onClick={() => handleDelete(acc.id)}
-                  className="rounded-xl p-2 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
-                >
-                  <Trash2 className="h-4 w-4" />
-                </button>
+
+                {/* Inline Settings & Proxy Editor */}
+                {editingSettingsId === acc.id && (
+                  <div className="rounded-xl border border-slate-700/80 bg-slate-900/70 p-4 space-y-3">
+                    <div className="text-xs font-semibold text-slate-200">
+                      Настройки аккаунта и прокси
+                    </div>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-[11px] text-slate-400">Название</label>
+                        <input
+                          value={editLabel}
+                          onChange={(e) => setEditLabel(e.target.value)}
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-slate-400">Дневной лимит</label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={editLimit}
+                          onChange={(e) => setEditLimit(Number(e.target.value))}
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">
+                        Прокси (пусто = без прокси)
+                      </label>
+                      <div className="flex gap-1.5">
+                        <input
+                          value={editProxy}
+                          onChange={(e) => {
+                            setEditProxy(e.target.value);
+                            setEditProxyTest(null);
+                          }}
+                          placeholder="socks5://user:pass@ip:port"
+                          className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                        />
+                        <button
+                          type="button"
+                          disabled={testingEditProxy || !editProxy.trim()}
+                          onClick={() => runProxyTest(editProxy, 'edit')}
+                          className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                        >
+                          {testingEditProxy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            'Проверить'
+                          )}
+                        </button>
+                      </div>
+                      {renderProxyTestBadge(editProxyTest)}
+                    </div>
+                    <label className="flex items-center gap-2 text-xs text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={editReconnect}
+                        onChange={(e) => setEditReconnect(e.target.checked)}
+                        className="rounded border-slate-600 bg-slate-950"
+                      />
+                      Переподключить аккаунт сразу с новыми настройками
+                    </label>
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingSettingsId(null)}
+                        className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-700"
+                      >
+                        Отмена
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingSettings}
+                        onClick={() => handleSaveSettings(acc)}
+                        className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                      >
+                        {savingSettings ? 'Сохранение...' : 'Сохранить'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Inline Profile Editor */}
+                {editingProfileId === acc.id && (
+                  <div className="rounded-xl border border-indigo-500/30 bg-slate-900/70 p-4 space-y-3">
+                    <div className="text-xs font-semibold text-indigo-200">
+                      Редактирование профиля в {acc.channel}
+                    </div>
+
+                    {acc.channel !== 'WHATSAPP' ? (
+                      <>
+                        <div className="grid gap-3 sm:grid-cols-2">
+                          <div>
+                            <label className="mb-1 block text-[11px] text-slate-400">Имя</label>
+                            <input
+                              value={profFirstName}
+                              onChange={(e) => setProfFirstName(e.target.value)}
+                              placeholder="Иван · Менеджер"
+                              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block text-[11px] text-slate-400">Фамилия</label>
+                            <input
+                              value={profLastName}
+                              onChange={(e) => setProfLastName(e.target.value)}
+                              placeholder="Опционально"
+                              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] text-slate-400">
+                            Описание / О себе (Bio)
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={profBio}
+                            onChange={(e) => setProfBio(e.target.value)}
+                            placeholder="Отвечаем с 9:00 до 19:00 · site.ru"
+                            className="w-full rounded-lg border border-slate-700 bg-slate-950 p-2 text-xs text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] text-slate-400">Аватарка</label>
+                          <div className="flex items-center gap-3">
+                            {profAvatar && (
+                              <img
+                                src={profAvatar}
+                                alt="Preview"
+                                className="h-10 w-10 rounded-full object-cover ring-1 ring-slate-700"
+                              />
+                            )}
+                            <label className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700">
+                              <Upload className="h-3.5 w-3.5" />
+                              Выбрать фото
+                              <input
+                                type="file"
+                                accept="image/*"
+                                className="hidden"
+                                onChange={(e) => handleAvatarFile(e.target.files?.[0])}
+                              />
+                            </label>
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div>
+                          <label className="mb-1 block text-[11px] text-slate-400">
+                            Статус / Сведения (About) в WhatsApp
+                          </label>
+                          <input
+                            value={profBio}
+                            onChange={(e) => setProfBio(e.target.value)}
+                            placeholder="На связи Пн–Пт 9:00–19:00"
+                            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                          />
+                        </div>
+                        <p className="text-[11px] text-slate-500">
+                          Примечание: протокол WhatsApp Linked Devices позволяет менять статус (About); имя и
+                          аватарка редактируются на основном телефоне.
+                        </p>
+                      </>
+                    )}
+
+                    {feedback && (
+                      <div
+                        className={`rounded-lg px-3 py-2 text-xs ${
+                          feedback.ok
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : 'bg-rose-500/15 text-rose-300'
+                        }`}
+                      >
+                        {feedback.text}
+                      </div>
+                    )}
+
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingProfileId(null)}
+                        className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-700"
+                      >
+                        Закрыть
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingProfile}
+                        onClick={() => handleSaveProfile(acc)}
+                        className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                      >
+                        {savingProfile ? 'Обновление...' : 'Обновить профиль'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Live QR code for WhatsApp, Telegram & MAX */}
+                {acc.status === 'QR_READY' && acc.lastQr && (
+                  <div className="flex flex-col items-center rounded-xl bg-white p-4">
+                    <QRCodeSVG value={acc.lastQr} size={200} />
+                    <p className="mt-2 text-center text-xs font-medium text-slate-700">
+                      {acc.channel === 'TELEGRAM'
+                        ? 'Отсканируйте в Telegram → Настройки → Устройства → Подключить устройство'
+                        : acc.channel === 'MAX'
+                          ? 'Отсканируйте в MAX → Настройки → Устройства → Подключить устройство'
+                          : 'Отсканируйте в WhatsApp → Связанные устройства'}
+                    </p>
+                  </div>
+                )}
+
+                {/* Telegram SMS / App Code input */}
+                {acc.status === 'CODE_REQUIRED' && (
+                  <div className="flex gap-2">
+                    <input
+                      value={codeInputs[acc.id] || ''}
+                      onChange={(e) => setCodeInputs((p) => ({ ...p, [acc.id]: e.target.value }))}
+                      placeholder="Код из Telegram (например 12345)"
+                      className="flex-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
+                    />
+                    <button
+                      onClick={() => handleSubmitCode(acc.id)}
+                      className="rounded-xl bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500"
+                    >
+                      Подтвердить
+                    </button>
+                  </div>
+                )}
+
+                {/* Telegram / MAX 2FA Password input */}
+                {acc.status === 'PASSWORD_REQUIRED' && (
+                  <div className="flex gap-2">
+                    <input
+                      type="password"
+                      value={passInputs[acc.id] || ''}
+                      onChange={(e) => setPassInputs((p) => ({ ...p, [acc.id]: e.target.value }))}
+                      placeholder="Облачный пароль 2FA"
+                      className="flex-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
+                    />
+                    <button
+                      onClick={() => handleSubmitPassword(acc.id)}
+                      className="rounded-xl bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500"
+                    >
+                      Войти
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() => openSettings(acc)}
+                      className="flex items-center gap-1.5 rounded-xl bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                    >
+                      <Settings className="h-3.5 w-3.5" /> Настройки
+                    </button>
+                    {acc.status === 'CONNECTED' && (
+                      <button
+                        onClick={() => openProfile(acc)}
+                        className="flex items-center gap-1.5 rounded-xl bg-indigo-600/20 px-3 py-2 text-xs font-medium text-indigo-200 ring-1 ring-indigo-500/30 hover:bg-indigo-600/30"
+                      >
+                        <UserCog className="h-3.5 w-3.5" /> Профиль
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {acc.status !== 'CONNECTED' ? (
+                      <button
+                        onClick={() => handleConnect(acc)}
+                        className="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-500"
+                      >
+                        <Power className="h-3.5 w-3.5" /> Подключить
+                      </button>
+                    ) : (
+                      <button
+                        onClick={() => handleDisconnect(acc.id)}
+                        className="flex items-center gap-1.5 rounded-xl bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                      >
+                        <PowerOff className="h-3.5 w-3.5" /> Отключить
+                      </button>
+                    )}
+                    <button
+                      onClick={() => handleDelete(acc.id)}
+                      className="rounded-xl p-2 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     </AppShell>

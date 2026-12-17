@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import io
 import json
 import os
 import random
@@ -10,7 +12,9 @@ import redis.asyncio as aioredis
 import socks
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError, SessionPasswordNeededError
+from telethon.tl.functions.account import UpdateProfileRequest
 from telethon.tl.functions.contacts import DeleteContactsRequest, ImportContactsRequest
+from telethon.tl.functions.photos import UploadProfilePhotoRequest
 from telethon.tl.types import InputPhoneContact
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
@@ -433,6 +437,55 @@ class TelegramManager:
             )
 
 
+    async def update_profile(self, cmd: dict):
+        account_id = cmd["accountId"]
+        workspace_id = cmd["workspaceId"]
+        payload = cmd.get("payload") or {}
+        state = self.sessions.get(account_id)
+        if not state or not state.client.is_connected():
+            await self.publish(
+                "profile.updated",
+                account_id,
+                workspace_id,
+                {"ok": False, "error": "Telegram сессия не подключена"},
+            )
+            return
+
+        try:
+            first_name = payload.get("firstName")
+            last_name = payload.get("lastName")
+            bio = payload.get("bio")
+            avatar_b64 = payload.get("avatarBase64")
+
+            kwargs = {}
+            if first_name is not None and str(first_name).strip():
+                kwargs["first_name"] = str(first_name).strip()
+            if last_name is not None:
+                kwargs["last_name"] = str(last_name).strip()
+            if bio is not None:
+                kwargs["about"] = str(bio).strip()
+
+            if kwargs:
+                await state.client(UpdateProfileRequest(**kwargs))
+
+            if avatar_b64:
+                raw_b64 = avatar_b64.split(",", 1)[-1]
+                img_bytes = base64.b64decode(raw_b64)
+                buf = io.BytesIO(img_bytes)
+                buf.name = "avatar.jpg"
+                uploaded = await state.client.upload_file(buf)
+                await state.client(UploadProfilePhotoRequest(file=uploaded))
+
+            await self.publish("profile.updated", account_id, workspace_id, {"ok": True})
+        except Exception as exc:
+            await self.publish(
+                "profile.updated",
+                account_id,
+                workspace_id,
+                {"ok": False, "error": str(exc)},
+            )
+
+
 async def main():
     rdb = aioredis.from_url(REDIS_URL, decode_responses=True)
     manager = TelegramManager(rdb)
@@ -471,6 +524,8 @@ async def main():
                 asyncio.create_task(manager.check_contacts(cmd))
             elif cmd_type == "message.send":
                 asyncio.create_task(manager.send_message(cmd))
+            elif cmd_type == "profile.update":
+                asyncio.create_task(manager.update_profile(cmd))
         except Exception as exc:
             print(f"[tg-worker] Command handling error: {exc}")
 

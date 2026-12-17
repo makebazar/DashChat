@@ -1,11 +1,12 @@
 import asyncio
+import base64
 import json
 import os
 from pathlib import Path
 from typing import Dict, Optional
 
 import redis.asyncio as aioredis
-from pymax import ExtraConfig, Message, QrAuthFlow, WebClient
+from pymax import ExtraConfig, Message, Photo, QrAuthFlow, WebClient
 
 
 def patch_pymax_models():
@@ -381,6 +382,55 @@ class MaxManager:
             )
 
 
+    async def update_profile(self, cmd: dict):
+        account_id = cmd["accountId"]
+        workspace_id = cmd["workspaceId"]
+        payload = cmd.get("payload") or {}
+        state = self.sessions.get(account_id)
+        if not state or not state.client.is_connected:
+            await self.publish(
+                "profile.updated",
+                account_id,
+                workspace_id,
+                {"ok": False, "error": "MAX сессия не подключена"},
+            )
+            return
+
+        try:
+            first_name = (payload.get("firstName") or "").strip()
+            last_name = payload.get("lastName")
+            bio = payload.get("bio")
+            avatar_b64 = payload.get("avatarBase64")
+
+            if not first_name:
+                me = getattr(state.client, "me", None)
+                contact = getattr(me, "contact", None) if me else None
+                first_name = extract_user_name(contact) if contact else ""
+            if not first_name:
+                raise ValueError("Укажите имя профиля для MAX")
+
+            photo_obj = None
+            if avatar_b64:
+                raw_b64 = avatar_b64.split(",", 1)[-1]
+                img_bytes = base64.b64decode(raw_b64)
+                photo_obj = Photo(raw=img_bytes, name="avatar.jpg")
+
+            await state.client.change_profile(
+                first_name=first_name,
+                last_name=(str(last_name).strip() if last_name is not None else None),
+                description=(str(bio).strip() if bio is not None else None),
+                photo=photo_obj,
+            )
+            await self.publish("profile.updated", account_id, workspace_id, {"ok": True})
+        except Exception as exc:
+            await self.publish(
+                "profile.updated",
+                account_id,
+                workspace_id,
+                {"ok": False, "error": str(exc)},
+            )
+
+
 async def main():
     rdb = aioredis.from_url(REDIS_URL, decode_responses=True)
     manager = MaxManager(rdb)
@@ -416,6 +466,8 @@ async def main():
                 asyncio.create_task(manager.check_contacts(cmd))
             elif cmd_type == "message.send":
                 asyncio.create_task(manager.send_message(cmd))
+            elif cmd_type == "profile.update":
+                asyncio.create_task(manager.update_profile(cmd))
         except Exception as exc:
             print(f"[max-worker] Command handling error: {exc}")
 

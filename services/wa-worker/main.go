@@ -388,6 +388,49 @@ func (m *Manager) sendMessage(ctx context.Context, cmd WorkerCommand) {
 	})
 }
 
+func (m *Manager) updateProfile(ctx context.Context, cmd WorkerCommand) {
+	bio, _ := cmd.Payload["bio"].(string)
+	m.mu.RLock()
+	entry, ok := m.sessions[cmd.AccountID]
+	m.mu.RUnlock()
+	if !ok || !entry.Client.IsConnected() {
+		m.publish(ctx, WorkerEvent{
+			Type:        "profile.updated",
+			AccountID:   cmd.AccountID,
+			WorkspaceID: cmd.WorkspaceID,
+			Payload:     map[string]interface{}{"ok": false, "error": "WhatsApp сессия не подключена"},
+		})
+		return
+	}
+
+	if bio == "" {
+		m.publish(ctx, WorkerEvent{
+			Type:        "profile.updated",
+			AccountID:   cmd.AccountID,
+			WorkspaceID: cmd.WorkspaceID,
+			Payload:     map[string]interface{}{"ok": false, "error": "Введите текст статуса (About) для WhatsApp"},
+		})
+		return
+	}
+
+	if err := entry.Client.SetStatusMessage(ctx, types.SetStatusInput{Text: &bio}); err != nil {
+		m.publish(ctx, WorkerEvent{
+			Type:        "profile.updated",
+			AccountID:   cmd.AccountID,
+			WorkspaceID: cmd.WorkspaceID,
+			Payload:     map[string]interface{}{"ok": false, "error": err.Error()},
+		})
+		return
+	}
+
+	m.publish(ctx, WorkerEvent{
+		Type:        "profile.updated",
+		AccountID:   cmd.AccountID,
+		WorkspaceID: cmd.WorkspaceID,
+		Payload:     map[string]interface{}{"ok": true},
+	})
+}
+
 func extractText(msg *waE2E.Message) string {
 	if msg == nil {
 		return ""
@@ -462,6 +505,8 @@ func main() {
 				go manager.checkContacts(ctx, cmd)
 			case "message.send":
 				go manager.sendMessage(ctx, cmd)
+			case "profile.update":
+				go manager.updateProfile(ctx, cmd)
 			}
 		}
 	}
