@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
-import { MessageSquare, Users, Send, Smartphone, LogOut, Radio, Sparkles } from 'lucide-react';
+import { MessageSquare, Users, Send, Smartphone, LogOut, Radio, Sparkles, BellRing } from 'lucide-react';
 import { apiFetch, clearToken, disconnectSocket, getSocket, getToken } from '@/lib/api';
 
 interface MeResponse {
@@ -13,6 +13,7 @@ interface MeResponse {
 
 const navItems = [
   { href: '/inbox', label: 'Чаты (Inbox)', icon: MessageSquare },
+  { href: '/escalations', label: 'Уточнения AI', icon: BellRing },
   { href: '/contacts', label: 'База и Чекер', icon: Users },
   { href: '/campaigns', label: 'Рассылки', icon: Send },
   { href: '/accounts', label: 'Аккаунты', icon: Smartphone },
@@ -25,6 +26,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [me, setMe] = useState<MeResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [unreadTotal, setUnreadTotal] = useState(0);
+  const [pendingEscalations, setPendingEscalations] = useState(0);
 
   useEffect(() => {
     if (!getToken()) {
@@ -40,7 +42,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         .then((r) => setUnreadTotal(r.unreadCount))
         .catch(() => {});
     };
+    const refreshEscalations = () => {
+      apiFetch<{ pendingCount: number }>('/api/ai/escalations/pending-count')
+        .then((r) => setPendingEscalations(r.pendingCount))
+        .catch(() => {});
+    };
     refreshUnread();
+    refreshEscalations();
 
     const sock = getSocket();
     if (!sock) return;
@@ -48,13 +56,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     const onConnect = () => setWsConnected(true);
     const onDisconnect = () => setWsConnected(false);
     const onMessageNew = () => refreshUnread();
+    const onEscChange = () => refreshEscalations();
     sock.on('connect', onConnect);
     sock.on('disconnect', onDisconnect);
     sock.on('message:new', onMessageNew);
+    sock.on('escalation:new', onEscChange);
+    sock.on('escalation:updated', onEscChange);
     return () => {
       sock.off('connect', onConnect);
       sock.off('disconnect', onDisconnect);
       sock.off('message:new', onMessageNew);
+      sock.off('escalation:new', onEscChange);
+      sock.off('escalation:updated', onEscChange);
     };
   }, [router, pathname]);
 
@@ -100,6 +113,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 {item.href === '/inbox' && unreadTotal > 0 && (
                   <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-indigo-600 px-1.5 text-[11px] font-semibold text-white">
                     {unreadTotal > 99 ? '99+' : unreadTotal}
+                  </span>
+                )}
+                {item.href === '/escalations' && pendingEscalations > 0 && (
+                  <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-amber-500 px-1.5 text-[11px] font-bold text-slate-950">
+                    {pendingEscalations > 99 ? '99+' : pendingEscalations}
                   </span>
                 )}
               </Link>

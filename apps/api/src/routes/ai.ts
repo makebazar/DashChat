@@ -8,7 +8,7 @@ import {
   callLlm,
   ChatMessage,
   getOrCreateAiSettings,
-  parseExamplePairs,
+  resolveEscalationWithAi,
 } from '../lib/ai';
 
 const updateAiSettingsSchema = z.object({
@@ -44,6 +44,9 @@ const updateAiSettingsSchema = z.object({
   pauseOnHumanReply: z.boolean().optional(),
   handoffKeywords: z.array(z.string()).max(100).optional(),
   handoffPhrase: z.string().max(1000).optional(),
+  escalationEnabled: z.boolean().optional(),
+  escalationTopics: z.string().max(4000).optional(),
+  escalationClientPhrase: z.string().max(1000).optional(),
   copilotEnabled: z.boolean().optional(),
   campaignRewritePrompt: z.string().max(8000).optional(),
 });
@@ -130,6 +133,11 @@ export async function aiRoutes(app: FastifyInstance) {
           ? { handoffKeywords: data.handoffKeywords.map((s) => s.trim()).filter(Boolean) }
           : {}),
         ...(data.handoffPhrase !== undefined ? { handoffPhrase: data.handoffPhrase } : {}),
+        ...(data.escalationEnabled !== undefined ? { escalationEnabled: data.escalationEnabled } : {}),
+        ...(data.escalationTopics !== undefined ? { escalationTopics: data.escalationTopics } : {}),
+        ...(data.escalationClientPhrase !== undefined
+          ? { escalationClientPhrase: data.escalationClientPhrase }
+          : {}),
         ...(data.copilotEnabled !== undefined ? { copilotEnabled: data.copilotEnabled } : {}),
         ...(data.campaignRewritePrompt !== undefined ? { campaignRewritePrompt: data.campaignRewritePrompt } : {}),
       },
@@ -205,5 +213,63 @@ export async function aiRoutes(app: FastifyInstance) {
         error: err instanceof Error ? err.message : 'Ошибка генерации ответа',
       });
     }
+  });
+
+  app.get('/api/ai/escalations/pending-count', { preHandler: requireAuth }, async (request) => {
+    const { workspaceId } = request.auth!;
+    const count = await prisma.aiEscalation.count({
+      where: { workspaceId, status: 'PENDING' },
+    });
+    return { pendingCount: count };
+  });
+
+  app.get('/api/ai/escalations', { preHandler: requireAuth }, async (request) => {
+    const { workspaceId } = request.auth!;
+    const { status } = (request.query as { status?: string }) || {};
+    return prisma.aiEscalation.findMany({
+      where: {
+        workspaceId,
+        ...(status && status !== 'ALL' ? { status } : {}),
+      },
+      include: {
+        conversation: {
+          include: {
+            contact: true,
+            account: { select: { id: true, label: true, channel: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+  });
+
+  app.post('/api/ai/escalations/:id/answer', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const { id } = request.params as { id: string };
+    const { managerAnswer } = (request.body as { managerAnswer?: string }) || {};
+    if (!managerAnswer?.trim()) {
+      return reply.status(400).send({ error: 'Введите ответ для AI-ассистента' });
+    }
+    try {
+      const updated = await resolveEscalationWithAi(workspaceId, id, managerAnswer.trim());
+      return updated;
+    } catch (err) {
+      return reply.status(400).send({
+        error: err instanceof Error ? err.message : 'Не удалось отправить ответ через AI',
+      });
+    }
+  });
+
+  app.post('/api/ai/escalations/:id/dismiss', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const { id } = request.params as { id: string };
+    const existing = await prisma.aiEscalation.findFirst({ where: { id, workspaceId } });
+    if (!existing) return reply.status(404).send({ error: 'Запрос не найден' });
+    const updated = await prisma.aiEscalation.update({
+      where: { id: existing.id },
+      data: { status: 'DISMISSED', answeredAt: new Date() },
+    });
+    return updated;
   });
 }

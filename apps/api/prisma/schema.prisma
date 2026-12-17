@@ -77,41 +77,63 @@ model Workspace {
   campaigns     Campaign[]
   conversations Conversation[]
   aiSettings    AiSettings?
+  escalations   AiEscalation[]
 }
 
 model AiSettings {
-  id                    String        @id @default(cuid())
-  workspaceId           String        @unique
-  provider              String        @default("POLZA_AI")
-  baseUrl               String        @default("https://polza.ai/api/v1")
-  apiKey                String?
-  model                 String        @default("openai/gpt-4o-mini")
-  temperature           Float         @default(0.7)
-  maxTokens             Int           @default(500)
-  assistantName         String        @default("Анна")
-  assistantRole         String        @default("Менеджер по продажам")
-  companyName           String        @default("")
-  tone                  String        @default("friendly")
-  replyLength           String        @default("short")
-  useEmoji              Boolean       @default(true)
-  systemPrompt          String        @default("Ты вежливый и компетентный менеджер. Отвечай по делу, помогай клиенту и мягко веди диалог к целевому действию.")
-  knowledgeBase         String        @default("")
-  forbiddenTopics       String        @default("")
-  examplePairs          Json          @default("[]")
-  autoReplyEnabled      Boolean       @default(false)
-  autoReplyChannels     ChannelType[] @default([WHATSAPP, TELEGRAM, MAX])
-  replyDelayMinSec      Int           @default(3)
-  replyDelayMaxSec      Int           @default(8)
-  historyLimit          Int           @default(12)
-  pauseOnHumanReply     Boolean       @default(true)
-  handoffKeywords       String[]      @default(["оператор", "менеджер", "человек", "жалоба"])
-  handoffPhrase         String        @default("Передаю ваш вопрос живому специалисту, он скоро ответит!")
-  copilotEnabled        Boolean       @default(true)
-  campaignRewritePrompt String        @default("Перефразируй сообщение естественно и дружелюбно, сохранив смысл, цифры и ссылки. Не добавляй лишней воды. Верни только готовый текст сообщения.")
-  createdAt             DateTime      @default(now())
-  updatedAt             DateTime      @updatedAt
+  id                     String        @id @default(cuid())
+  workspaceId            String        @unique
+  provider               String        @default("POLZA_AI")
+  baseUrl                String        @default("https://polza.ai/api/v1")
+  apiKey                 String?
+  model                  String        @default("openai/gpt-4o-mini")
+  temperature            Float         @default(0.7)
+  maxTokens              Int           @default(500)
+  assistantName          String        @default("Анна")
+  assistantRole          String        @default("Менеджер по продажам")
+  companyName            String        @default("")
+  tone                   String        @default("friendly")
+  replyLength            String        @default("short")
+  useEmoji               Boolean       @default(true)
+  systemPrompt           String        @default("Ты вежливый и компетентный менеджер. Отвечай по делу, помогай клиенту и мягко веди диалог к целевому действию.")
+  knowledgeBase          String        @default("")
+  forbiddenTopics        String        @default("")
+  examplePairs           Json          @default("[]")
+  autoReplyEnabled       Boolean       @default(false)
+  autoReplyChannels      ChannelType[] @default([WHATSAPP, TELEGRAM, MAX])
+  replyDelayMinSec       Int           @default(3)
+  replyDelayMaxSec       Int           @default(8)
+  historyLimit           Int           @default(12)
+  pauseOnHumanReply      Boolean       @default(true)
+  handoffKeywords        String[]      @default(["оператор", "менеджер", "человек", "жалоба"])
+  handoffPhrase          String        @default("Передаю ваш вопрос живому специалисту, он скоро ответит!")
+  escalationEnabled      Boolean       @default(true)
+  escalationTopics       String        @default("свободное время записи, индивидуальная скидка, нестандартные работы или то, чего нет в базе знаний")
+  escalationClientPhrase String        @default("Секунду, уточню информацию и сразу вернусь к вам!")
+  copilotEnabled         Boolean       @default(true)
+  campaignRewritePrompt  String        @default("Перефразируй сообщение естественно и дружелюбно, сохранив смысл, цифры и ссылки. Не добавляй лишней воды. Верни только готовый текст сообщения.")
+  createdAt              DateTime      @default(now())
+  updatedAt              DateTime      @updatedAt
 
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+}
+
+model AiEscalation {
+  id                 String    @id @default(cuid())
+  workspaceId        String
+  conversationId     String
+  status             String    @default("PENDING")
+  clientMessage      String
+  questionForManager String
+  managerAnswer      String?
+  aiFinalReply       String?
+  createdAt          DateTime  @default(now())
+  answeredAt         DateTime?
+
+  workspace    Workspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, status, createdAt])
 }
 
 model User {
@@ -248,8 +270,9 @@ model Conversation {
   workspace  Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   contact    Contact        @relation(fields: [contactId], references: [id], onDelete: Cascade)
   account    ChannelAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
-  assignedTo User?          @relation("AssignedManager", fields: [assignedToId], references: [id], onDelete: SetNull)
-  messages   Message[]
+  assignedTo  User?          @relation("AssignedManager", fields: [assignedToId], references: [id], onDelete: SetNull)
+  messages    Message[]
+  escalations AiEscalation[]
 
   @@unique([workspaceId, contactId, channel, accountId])
   @@index([workspaceId, lastMessageAt])

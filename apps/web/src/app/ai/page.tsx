@@ -48,6 +48,9 @@ interface AiSettings {
   pauseOnHumanReply: boolean;
   handoffKeywords: string[];
   handoffPhrase: string;
+  escalationEnabled: boolean;
+  escalationTopics: string;
+  escalationClientPhrase: string;
   copilotEnabled: boolean;
   campaignRewritePrompt: string;
 }
@@ -677,6 +680,54 @@ export default function AiSettingsPage() {
                   />
                 </div>
               </div>
+            </div>
+
+            {/* Human-in-the-Loop Escalations */}
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-sm font-medium text-amber-200">
+                    Уточнения у менеджера («Уточню и вернусь»)
+                  </div>
+                  <div className="text-xs text-slate-400">
+                    Если клиент спрашивает свободное время записи или то, чего нет в базе — AI присылает вопрос во
+                    вкладку «Уточнения AI», а после вашего ответа сама возвращается к клиенту.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.escalationEnabled}
+                  onChange={(e) => update('escalationEnabled', e.target.checked)}
+                  className="h-4 w-4 accent-amber-500"
+                />
+              </div>
+
+              {settings.escalationEnabled && (
+                <div className="grid gap-3 md:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-xs text-slate-400">
+                      По каким темам AI должна уточнять у менеджера
+                    </label>
+                    <input
+                      value={settings.escalationTopics}
+                      onChange={(e) => update('escalationTopics', e.target.value)}
+                      placeholder="свободное время записи, индивидуальная скидка, наличие..."
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-slate-400">
+                      Что AI пишет клиенту, пока ждёт ваш ответ
+                    </label>
+                    <input
+                      value={settings.escalationClientPhrase}
+                      onChange={(e) => update('escalationClientPhrase', e.target.value)}
+                      placeholder="Секунду, уточню у мастера и сразу вернусь к вам!"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Mode 2 & 3 */}

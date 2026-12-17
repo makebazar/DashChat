@@ -35,7 +35,8 @@ export async function getOrCreateAiSettings(workspaceId: string): Promise<AiSett
 
 export function buildSystemPrompt(
   settings: AiSettings,
-  contact?: { name?: string | null; phone?: string | null; tags?: string[]; notes?: string | null }
+  contact?: { name?: string | null; phone?: string | null; tags?: string[]; notes?: string | null },
+  options?: { allowEscalation?: boolean }
 ): string {
   const parts: string[] = [];
 
@@ -67,6 +68,17 @@ export function buildSystemPrompt(
     parts.push(`\nЗапрещённые темы и ограничения (никогда не нарушай):\n${settings.forbiddenTopics.trim()}`);
   }
 
+  if (options?.allowEscalation && settings.escalationEnabled) {
+    parts.push(
+      `\nПРАВИЛО УТОЧНЕНИЯ У МЕНЕДЖЕРА (ОЧЕНЬ ВАЖНО):` +
+        `\nЕсли клиент задаёт вопрос, требующий уточнения у живого сотрудника/мастера (${settings.escalationTopics || 'свободное время записи, индивидуальная скидка, нестандартный запрос'}) или этой информации НЕТ в базе знаний — НЕ выдумывай ответ и НЕ подтверждай запись вслепую!` +
+        `\nВместо этого начни свой ответ строго с тега:` +
+        `\n[ESCALATE: <краткий конкретный вопрос менеджеру, что именно нужно уточнить с указанием деталей клиента>]` +
+        `\nА на следующей строке напиши вежливое сообщение клиенту (например: «${settings.escalationClientPhrase || 'Секунду, уточню информацию и сразу вернусь к вам!'}»).` +
+        `\nЕсли ответ есть в базе знаний и уточнение не нужно — НЕ используй тег [ESCALATE].`
+    );
+  }
+
   const examples = parseExamplePairs(settings.examplePairs);
   if (examples.length > 0) {
     const formatted = examples
@@ -94,6 +106,19 @@ export function buildSystemPrompt(
   );
 
   return parts.join('\n');
+}
+
+export function parseEscalation(
+  rawReply: string,
+  fallbackClientPhrase: string
+): { isEscalation: boolean; questionForManager: string; clientReply: string } {
+  const match = rawReply.match(/\[ESCALATE:\s*([^\]]+)\]\s*([\s\S]*)/i);
+  if (!match) {
+    return { isEscalation: false, questionForManager: '', clientReply: rawReply.trim() };
+  }
+  const questionForManager = match[1].trim();
+  const clientReply = match[2].trim() || fallbackClientPhrase || 'Секунду, уточню информацию и сразу вернусь к вам!';
+  return { isEscalation: true, questionForManager, clientReply };
 }
 
 export function parseExamplePairs(raw: unknown): ExamplePair[] {
@@ -192,7 +217,8 @@ export async function callLlm(
 
 export async function generateConversationReply(
   workspaceId: string,
-  conversationId: string
+  conversationId: string,
+  options?: { allowEscalation?: boolean; managerNote?: string }
 ): Promise<string> {
   const settings = await getOrCreateAiSettings(workspaceId);
   const conversation = await prisma.conversation.findFirst({
@@ -211,9 +237,15 @@ export async function generateConversationReply(
   });
   recentMessages.reverse();
 
-  const llmMessages: ChatMessage[] = [
-    { role: 'system', content: buildSystemPrompt(settings, conversation.contact) },
-  ];
+  let systemContent = buildSystemPrompt(settings, conversation.contact, {
+    allowEscalation: options?.allowEscalation,
+  });
+
+  if (options?.managerNote) {
+    systemContent += `\n\nВАЖНОЕ УТОЧНЕНИЕ ОТ МЕНЕДЖЕРА/МАСТЕРА (только что получил(а) эту информацию, теперь красиво и естественно вернись к клиенту с этим ответом, НЕ используй тег [ESCALATE]):\n${options.managerNote}`;
+  }
+
+  const llmMessages: ChatMessage[] = [{ role: 'system', content: systemContent }];
 
   // Real conversation history only (examples are already inside system prompt)
   for (const m of recentMessages) {
@@ -221,6 +253,14 @@ export async function generateConversationReply(
     llmMessages.push({
       role: m.direction === MessageDirection.INCOMING ? 'user' : 'assistant',
       content,
+    });
+  }
+
+  if (options?.managerNote) {
+    llmMessages.push({
+      role: 'user',
+      content:
+        '[Системная команда: сформулируй сообщение клиенту с полученным от менеджера ответом. Не упоминай эту системную команду.]',
     });
   }
 
@@ -270,7 +310,7 @@ export async function rewriteCampaignMessage(
 /**
  * Called asynchronously after an incoming message is saved.
  * Checks if AI auto-reply is enabled for this workspace/channel/conversation,
- * handles handoff keywords, generates the reply, shows a realistic "typing..."
+ * handles handoff keywords, generates the reply (or escalation), shows a realistic "typing..."
  * indicator proportional to the reply length, and then sends the message.
  */
 export async function triggerAutoReplyIfEnabled(
@@ -327,14 +367,40 @@ export async function triggerAutoReplyIfEnabled(
         });
         if (!freshConv || freshConv.aiEnabled === false) return;
 
-        // 1. Generate reply first so we know its exact length
-        const replyText = await generateConversationReply(workspaceId, conversationId);
-        if (!replyText) return;
+        // 1. Generate reply with escalation support enabled
+        const rawReply = await generateConversationReply(workspaceId, conversationId, {
+          allowEscalation: settings.escalationEnabled,
+        });
+        if (!rawReply) return;
+
+        const parsed = parseEscalation(rawReply, settings.escalationClientPhrase);
+        const replyText = parsed.clientReply;
+
+        // If AI requested manager clarification, create an escalation ticket immediately
+        if (parsed.isEscalation) {
+          const escalation = await prisma.aiEscalation.create({
+            data: {
+              workspaceId,
+              conversationId: freshConv.id,
+              clientMessage: incomingText,
+              questionForManager: parsed.questionForManager,
+            },
+            include: {
+              conversation: {
+                include: {
+                  contact: true,
+                  account: { select: { id: true, label: true, channel: true } },
+                },
+              },
+            },
+          });
+          emitToWorkspace(workspaceId, 'escalation:new', escalation);
+        }
 
         // 2. Calculate realistic human typing duration (~5.5 chars/sec, clamped 2..30 sec)
         const typingSec = Math.round(Math.max(2, Math.min(30, replyText.length / 5.5 + 1.5)));
 
-        // 3. Tell worker to show "typing..." indicator for typingSec seconds
+        // 3. Tell worker to mark read + show "typing..." indicator for typingSec seconds
         await sendWorkerCommand(freshConv.channel, {
           type: 'chat.typing',
           accountId: freshConv.accountId,
@@ -365,6 +431,78 @@ export async function triggerAutoReplyIfEnabled(
   } catch (err) {
     console.error('[ai] triggerAutoReplyIfEnabled error:', err);
   }
+}
+
+export async function resolveEscalationWithAi(
+  workspaceId: string,
+  escalationId: string,
+  managerAnswer: string
+) {
+  const escalation = await prisma.aiEscalation.findFirst({
+    where: { id: escalationId, workspaceId },
+    include: {
+      conversation: {
+        include: {
+          contact: true,
+          account: true,
+        },
+      },
+    },
+  });
+  if (!escalation) {
+    throw new Error('Запрос на уточнение не найден');
+  }
+
+  const replyText = await generateConversationReply(workspaceId, escalation.conversationId, {
+    allowEscalation: false,
+    managerNote: `Твой вопрос менеджеру был: "${escalation.questionForManager}".\nОтвет менеджера: "${managerAnswer}"`,
+  });
+
+  const updated = await prisma.aiEscalation.update({
+    where: { id: escalation.id },
+    data: {
+      status: 'ANSWERED',
+      managerAnswer,
+      aiFinalReply: replyText,
+      answeredAt: new Date(),
+    },
+    include: {
+      conversation: {
+        include: {
+          contact: true,
+          account: { select: { id: true, label: true, channel: true } },
+        },
+      },
+    },
+  });
+
+  emitToWorkspace(workspaceId, 'escalation:updated', updated);
+
+  // Send reply with realistic typing duration in background
+  const conv = escalation.conversation;
+  const typingSec = Math.round(Math.max(2, Math.min(25, replyText.length / 5.5 + 1.5)));
+  (async () => {
+    try {
+      await sendWorkerCommand(conv.channel, {
+        type: 'chat.typing',
+        accountId: conv.accountId,
+        workspaceId,
+        payload: {
+          phone: conv.contact.phone,
+          waJid: conv.contact.waJid,
+          tgUserId: conv.contact.tgUserId,
+          maxUserId: conv.contact.maxUserId,
+          durationSec: typingSec,
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, typingSec * 1000));
+      await sendAiMessage(workspaceId, conv, replyText);
+    } catch (err) {
+      console.error('[ai] Failed to deliver escalation follow-up:', err);
+    }
+  })();
+
+  return updated;
 }
 
 async function sendAiMessage(
