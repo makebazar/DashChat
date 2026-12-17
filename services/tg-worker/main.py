@@ -87,8 +87,35 @@ class TelegramManager:
             if not event.is_private:
                 return
             text = event.raw_text or ""
-            if not text:
+            has_photo = bool(event.photo)
+            has_doc = bool(event.document)
+            if not text and not has_photo and not has_doc:
                 return
+
+            media_b64 = None
+            media_mime = None
+            media_name = None
+            if has_photo or has_doc:
+                try:
+                    file_size = getattr(getattr(event, "file", None), "size", 0) or 0
+                    if file_size <= 8 * 1024 * 1024:
+                        raw_bytes = await event.download_media(file=bytes)
+                        if isinstance(raw_bytes, (bytes, bytearray)) and len(raw_bytes) > 0:
+                            media_b64 = base64.b64encode(raw_bytes).decode("ascii")
+                            if has_photo:
+                                media_mime = "image/jpeg"
+                                media_name = "photo.jpg"
+                            else:
+                                fobj = getattr(event, "file", None)
+                                media_mime = getattr(fobj, "mime_type", None) or "application/octet-stream"
+                                ext = getattr(fobj, "ext", None) or ""
+                                media_name = getattr(fobj, "name", None) or f"file{ext}"
+                except Exception as exc:
+                    print(f"[tg-worker] Failed to download incoming media: {exc}")
+
+            if not text and not media_b64:
+                return
+
             sender = await event.get_sender()
             phone = getattr(sender, "phone", None)
             if phone and not phone.startswith("+"):
@@ -98,17 +125,22 @@ class TelegramManager:
             sender_name = " ".join(
                 filter(None, [getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])
             ).strip()
+            payload = {
+                "phone": phone,
+                "senderName": sender_name or getattr(sender, "username", "") or phone,
+                "senderExternalId": str(sender.id),
+                "externalId": str(event.id),
+                "body": text,
+            }
+            if media_b64:
+                payload["mediaBase64"] = media_b64
+                payload["mediaMime"] = media_mime
+                payload["mediaName"] = media_name
             await self.publish(
                 "message.incoming",
                 state.account_id,
                 state.workspace_id,
-                {
-                    "phone": phone,
-                    "senderName": sender_name or getattr(sender, "username", "") or phone,
-                    "senderExternalId": str(sender.id),
-                    "externalId": str(event.id),
-                    "body": text,
-                },
+                payload,
             )
 
     async def restore_saved_sessions(self):

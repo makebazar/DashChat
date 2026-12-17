@@ -204,7 +204,8 @@ class MaxManager:
         @client.on_message()
         async def on_message(message: Message, _c: WebClient = client):
             text = (message.text or "").strip()
-            if not text:
+            attaches = getattr(message, "attaches", None) or []
+            if not text and not attaches:
                 return
             sender_id = message.sender
             if sender_id is None or (state.my_id is not None and sender_id == state.my_id):
@@ -215,6 +216,31 @@ class MaxManager:
 
             if message.chat_id is not None and message.id:
                 state.last_incoming[str(sender_id)] = (int(message.chat_id), str(message.id))
+
+            media_b64 = None
+            media_mime = None
+            media_name = None
+            for att in attaches:
+                url = getattr(att, "base_url", None) or getattr(att, "url", None)
+                if url and isinstance(url, str) and url.startswith("http"):
+                    try:
+                        import urllib.request
+
+                        def _fetch(u: str) -> bytes:
+                            with urllib.request.urlopen(u, timeout=12) as resp:
+                                return resp.read(8 * 1024 * 1024 + 1)
+
+                        raw = await asyncio.to_thread(_fetch, url)
+                        if raw and len(raw) <= 8 * 1024 * 1024:
+                            media_b64 = base64.b64encode(raw).decode("ascii")
+                            media_mime = "image/jpeg"
+                            media_name = "photo.jpg"
+                            break
+                    except Exception as exc:
+                        print(f"[max-worker] Failed to download incoming attachment: {exc}")
+
+            if not text and not media_b64:
+                return
 
             phone = f"max:{sender_id}"
             sender_name = ""
@@ -228,17 +254,23 @@ class MaxManager:
             except Exception:
                 pass
 
+            payload = {
+                "phone": phone,
+                "senderName": sender_name or phone,
+                "senderExternalId": str(sender_id),
+                "externalId": str(message.id or ""),
+                "body": text,
+            }
+            if media_b64:
+                payload["mediaBase64"] = media_b64
+                payload["mediaMime"] = media_mime
+                payload["mediaName"] = media_name
+
             await self.publish(
                 "message.incoming",
                 account_id,
                 workspace_id,
-                {
-                    "phone": phone,
-                    "senderName": sender_name or phone,
-                    "senderExternalId": str(sender_id),
-                    "externalId": str(message.id or ""),
-                    "body": text,
-                },
+                payload,
             )
 
         async def runner():

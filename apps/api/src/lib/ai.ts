@@ -741,19 +741,21 @@ export async function extractClientMemory(workspaceId: string, conversationId: s
       {
         role: 'system',
         content:
-          `Ты модуль умной памяти и квалификации CRM. Извлекай, ОБНОВЛЯЙ (без дублей!) реальные факты о клиенте и определяй подходящие теги.\n` +
+          `Ты модуль структурированной CRM-карточки клиента. Заполняй и обновляй только сухие постоянные данные клиента в формате «Поле: Значение».\n` +
           (settings.memoryEnabled
-            ? `Что нужно запоминать: ${settings.memoryInstructions}\nТекущая память о клиенте: ${JSON.stringify(existingMemory)}\n`
+            ? `Что нужно сохранять: ${settings.memoryInstructions}\nТекущие поля карточки: ${JSON.stringify(existingMemory)}\n`
             : '') +
           (allowedAutoTags.length > 0
             ? `Доступные авто-теги стадии/интереса: ${JSON.stringify(allowedAutoTags)}\nТекущие теги клиента: ${JSON.stringify(existingTags)}\n`
             : '') +
           `Верни ТОЛЬКО валидный JSON без пояснений и markdown-обёрток:\n` +
-          `{"name": "Имя клиента или null", "facts": ["Факт 1", "Факт 2"], "tags": ["тег1"]}\n` +
-          `Правила:\n` +
-          `1. Если факт изменился (например, клиент назвал другую машину, бюджет или время) — ЗАМЕНИ старый факт на новый, НЕ дублируй.\n` +
-          `2. Удали устаревшие/опровергнутые факты. Максимум 15 коротких фактов. Никаких домыслов.\n` +
-          `3. В "tags" выбирай ТОЛЬКО теги из списка доступных авто-тегов (0–3 самых точных текущих тега). Если ни один не подходит — верни [].`,
+          `{"name": "Имя клиента или null", "facts": ["Авто: BMW X5 (2 класс)", "Услуга: Полировка", "Цена: 15 000 ₽", "Запись: 22 декабря"], "tags": ["тег1"]}\n` +
+          `СТРОГИЕ ПРАВИЛА:\n` +
+          `1. Каждый элемент в "facts" ОБЯЗАТЕЛЬНО пиши строго в формате "Короткий ключ: короткое значение" (например: "Авто: ...", "Услуга: ...", "Цена: ...", "Запись: ...", "Бонус: ...", "Бюджет: ...", "Город: ...").\n` +
+          `2. НИКОГДА не сохраняй временные действия, вопросы или пересказ диалога вроде «Клиент уточняет...», «Клиент спрашивает...», «Клиент прислал фото», «Перенесена и согласована...». Только сухие данные!\n` +
+          `3. Если значение поля изменилось (например, новая дата записи, другая услуга или цена) — ЗАМЕНИ старое значение в том же ключе, НЕ создавай дубли и синонимы (нельзя одновременно «Авто» и «Автомобиль»).\n` +
+          `4. Максимум 10 коротких полей. Убирай лишний мусор из старой памяти, если он не соответствует формату «Поле: Значение».\n` +
+          `5. В "tags" выбирай ТОЛЬКО теги из списка доступных авто-тегов (0–3 самых точных текущих тега).`,
       },
       { role: 'user', content: dialogText },
     ]
@@ -768,16 +770,20 @@ export async function extractClientMemory(workspaceId: string, conversationId: s
     tags?: unknown;
   };
 
-  const nextFacts =
-    settings.memoryEnabled && Array.isArray(parsed.facts)
-      ? Array.from(
-          new Set(
-            parsed.facts
-              .filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
-              .map((f) => f.trim())
-          )
-        ).slice(0, 15)
-      : existingMemory;
+  let nextFacts = existingMemory;
+  if (settings.memoryEnabled && Array.isArray(parsed.facts)) {
+    const byKey = new Map<string, string>();
+    for (const raw of parsed.facts) {
+      if (typeof raw !== 'string') continue;
+      const clean = raw.trim();
+      if (!clean) continue;
+      const colonIdx = clean.indexOf(':');
+      const dedupeKey =
+        colonIdx > 0 ? clean.slice(0, colonIdx).trim().toLowerCase() : clean.toLowerCase();
+      byKey.set(dedupeKey, clean);
+    }
+    nextFacts = Array.from(byKey.values()).slice(0, 10);
+  }
 
   // Merge AI auto-tags while preserving custom manual tags not in autoTagsList
   let nextTags = existingTags;

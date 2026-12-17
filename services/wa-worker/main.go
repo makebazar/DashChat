@@ -181,7 +181,44 @@ func (m *Manager) connectSession(rootCtx context.Context, accountID, workspaceID
 				return
 			}
 			body := extractText(v.Message)
-			if body == "" {
+			imgMsg := v.Message.GetImageMessage()
+			docMsg := v.Message.GetDocumentMessage()
+			if body == "" && imgMsg != nil {
+				body = imgMsg.GetCaption()
+			}
+			if body == "" && docMsg != nil {
+				body = docMsg.GetCaption()
+			}
+
+			var mediaB64, mediaMime, mediaName string
+			if imgMsg != nil {
+				if raw, err := client.Download(sessionCtx, imgMsg); err == nil && len(raw) > 0 && len(raw) <= 8*1024*1024 {
+					mediaB64 = base64.StdEncoding.EncodeToString(raw)
+					mediaMime = imgMsg.GetMimetype()
+					if mediaMime == "" {
+						mediaMime = "image/jpeg"
+					}
+					mediaName = "photo.jpg"
+				} else if err != nil {
+					log.Printf("[wa-worker] Failed to download incoming image: %v", err)
+				}
+			} else if docMsg != nil && docMsg.GetFileLength() <= 8*1024*1024 {
+				if raw, err := client.Download(sessionCtx, docMsg); err == nil && len(raw) > 0 {
+					mediaB64 = base64.StdEncoding.EncodeToString(raw)
+					mediaMime = docMsg.GetMimetype()
+					if mediaMime == "" {
+						mediaMime = "application/octet-stream"
+					}
+					mediaName = docMsg.GetFileName()
+					if mediaName == "" {
+						mediaName = "document"
+					}
+				} else if err != nil {
+					log.Printf("[wa-worker] Failed to download incoming document: %v", err)
+				}
+			}
+
+			if body == "" && mediaB64 == "" {
 				return
 			}
 			senderNonAD := v.Info.Sender.ToNonAD().String()
@@ -194,17 +231,23 @@ func (m *Manager) connectSession(rootCtx context.Context, accountID, workspaceID
 			m.mu.RUnlock()
 
 			senderPhone := "+" + v.Info.Sender.User
+			payload := map[string]interface{}{
+				"phone":            senderPhone,
+				"senderName":       v.Info.PushName,
+				"senderExternalId": senderNonAD,
+				"externalId":       v.Info.ID,
+				"body":             body,
+			}
+			if mediaB64 != "" {
+				payload["mediaBase64"] = mediaB64
+				payload["mediaMime"] = mediaMime
+				payload["mediaName"] = mediaName
+			}
 			m.publish(rootCtx, WorkerEvent{
 				Type:        "message.incoming",
 				AccountID:   accountID,
 				WorkspaceID: workspaceID,
-				Payload: map[string]interface{}{
-					"phone":            senderPhone,
-					"senderName":       v.Info.PushName,
-					"senderExternalId": senderNonAD,
-					"externalId":       v.Info.ID,
-					"body":             body,
-				},
+				Payload:     payload,
 			})
 		}
 	})

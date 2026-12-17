@@ -942,33 +942,52 @@ export default function InboxPage() {
               </div>
             </div>
 
-            {/* AI Memory about client */}
+            {/* AI Memory about client (Structured CRM Card) */}
             <div>
-              <div className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-emerald-300">
-                <Sparkles className="h-3.5 w-3.5" /> Память AI о клиенте
+              <div className="mb-2 flex items-center justify-between">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-300">
+                  <Sparkles className="h-3.5 w-3.5" /> Карточка клиента (AI)
+                </div>
+                {crmMemory.length > 0 && (
+                  <span className="text-[10px] text-slate-500">{crmMemory.length} пол.</span>
+                )}
               </div>
               {crmMemory.length === 0 ? (
-                <div className="mb-2 rounded-lg border border-dashed border-slate-800 p-2.5 text-[11px] text-slate-500">
-                  AI автоматически сохранит сюда факты из диалога (авто, услуга, дата и т.д.).
+                <div className="mb-2 rounded-xl border border-dashed border-slate-800 p-2.5 text-[11px] text-slate-500">
+                  AI автоматически заполнит структурированные поля из переписки (Авто, Услуга, Цена, Запись...).
                 </div>
               ) : (
-                <ul className="mb-2 space-y-1.5">
-                  {crmMemory.map((fact, i) => (
-                    <li
-                      key={i}
-                      className="flex items-start justify-between gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-2.5 py-1.5 text-xs text-slate-200"
-                    >
-                      <span>{fact}</span>
-                      <button
-                        type="button"
-                        onClick={() => setCrmMemory((prev) => prev.filter((_, idx) => idx !== i))}
-                        className="shrink-0 text-slate-500 hover:text-rose-400"
+                <div className="mb-2 overflow-hidden rounded-xl border border-slate-800 bg-slate-900/70 divide-y divide-slate-800/80">
+                  {crmMemory.map((fact, i) => {
+                    const colonIdx = fact.indexOf(':');
+                    const hasKey = colonIdx > 0 && colonIdx < 28;
+                    const label = hasKey ? fact.slice(0, colonIdx).trim() : null;
+                    const value = hasKey ? fact.slice(colonIdx + 1).trim() : fact;
+                    return (
+                      <div
+                        key={i}
+                        className="group flex items-start justify-between gap-2 px-3 py-2 text-xs hover:bg-slate-800/40"
                       >
-                        ×
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+                        <div className="min-w-0 flex-1">
+                          {label && (
+                            <div className="text-[10px] font-medium uppercase tracking-wide text-slate-400">
+                              {label}
+                            </div>
+                          )}
+                          <div className="break-words text-slate-100">{value}</div>
+                        </div>
+                        <button
+                          type="button"
+                          title="Удалить поле"
+                          onClick={() => setCrmMemory((prev) => prev.filter((_, idx) => idx !== i))}
+                          className="shrink-0 rounded p-0.5 text-slate-600 opacity-60 transition hover:bg-slate-800 hover:text-rose-400 group-hover:opacity-100"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
               )}
               <div className="flex gap-1.5">
                 <input
@@ -980,7 +999,7 @@ export default function InboxPage() {
                       addMemoryFact();
                     }
                   }}
-                  placeholder="Добавить факт вручную..."
+                  placeholder="Поле: Значение (Авто: BMW X5)"
                   className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-white"
                 />
                 <button
