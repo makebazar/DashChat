@@ -90,6 +90,7 @@ class SessionState:
         self.client = client
         self.task = task
         self.my_id: Optional[int] = None
+        self.last_incoming: Dict[str, tuple[int, str]] = {}
 
 
 def extract_user_name(user) -> str:
@@ -211,6 +212,9 @@ class MaxManager:
             # Skip group chats (usually negative chat_id in MAX)
             if message.chat_id is not None and message.chat_id < 0:
                 return
+
+            if message.chat_id is not None and message.id:
+                state.last_incoming[str(sender_id)] = (int(message.chat_id), str(message.id))
 
             phone = f"max:{sender_id}"
             sender_name = ""
@@ -570,6 +574,22 @@ class MaxManager:
             print(f"[max-worker] sync_chats error: {exc}")
 
 
+    async def send_typing(self, cmd: dict):
+        account_id = cmd["accountId"]
+        payload = cmd.get("payload") or {}
+        max_user_id = payload.get("maxUserId")
+        state = self.sessions.get(account_id)
+        if not state or not state.client.is_connected:
+            return
+
+        if max_user_id and str(max_user_id) in state.last_incoming:
+            chat_id, msg_id = state.last_incoming[str(max_user_id)]
+            try:
+                await state.client.read_message(chat_id=chat_id, message_id=msg_id)
+            except Exception as exc:
+                print(f"[max-worker] read_message error: {exc}")
+
+
 async def main():
     rdb = aioredis.from_url(REDIS_URL, decode_responses=True)
     manager = MaxManager(rdb)
@@ -611,6 +631,8 @@ async def main():
                 asyncio.create_task(manager.update_profile(cmd))
             elif cmd_type == "chats.sync":
                 asyncio.create_task(manager.sync_chats(cmd))
+            elif cmd_type == "chat.typing":
+                asyncio.create_task(manager.send_typing(cmd))
         except Exception as exc:
             print(f"[max-worker] Command handling error: {exc}")
 

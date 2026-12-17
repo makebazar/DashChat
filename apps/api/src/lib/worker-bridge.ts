@@ -15,7 +15,8 @@ export interface WorkerCommand {
     | 'message.send'
     | 'profile.get'
     | 'profile.update'
-    | 'chats.sync';
+    | 'chats.sync'
+    | 'chat.typing';
   accountId: string;
   workspaceId: string;
   payload?: Record<string, unknown>;

@@ -67,6 +67,16 @@ export function buildSystemPrompt(
     parts.push(`\nЗапрещённые темы и ограничения (никогда не нарушай):\n${settings.forbiddenTopics.trim()}`);
   }
 
+  const examples = parseExamplePairs(settings.examplePairs);
+  if (examples.length > 0) {
+    const formatted = examples
+      .map((ex, i) => `Пример ${i + 1}:\nКлиент: ${ex.user}\nОтвет: ${ex.assistant}`)
+      .join('\n\n');
+    parts.push(
+      `\nПримеры стиля ответов (ВАЖНО: это просто образцы тона и формулировок, а НЕ история текущего клиента! Никогда не упоминай машины, товары, имена или факты из этих примеров, если сам текущий клиент их не называл):\n${formatted}`
+    );
+  }
+
   if (contact) {
     const info = [
       contact.name ? `Имя клиента: ${contact.name}` : null,
@@ -80,7 +90,7 @@ export function buildSystemPrompt(
   }
 
   parts.push(
-    '\nОтвечай от первого лица как живой сотрудник в мессенджере. Не пиши «Как ИИ...» и не добавляй служебных префиксов.'
+    '\nОтвечай от первого лица как живой сотрудник в мессенджере. Не пиши «Как ИИ...» и не добавляй служебных префиксов. Отвечай строго по текущему диалогу с этим клиентом.'
   );
 
   return parts.join('\n');
@@ -205,13 +215,7 @@ export async function generateConversationReply(
     { role: 'system', content: buildSystemPrompt(settings, conversation.contact) },
   ];
 
-  // Few-shot examples
-  for (const ex of parseExamplePairs(settings.examplePairs)) {
-    llmMessages.push({ role: 'user', content: ex.user });
-    llmMessages.push({ role: 'assistant', content: ex.assistant });
-  }
-
-  // Real conversation history
+  // Real conversation history only (examples are already inside system prompt)
   for (const m of recentMessages) {
     const content = (m.body || '').trim() || (m.mediaName ? `[Файл: ${m.mediaName}]` : '[Медиа]');
     llmMessages.push({
@@ -266,7 +270,8 @@ export async function rewriteCampaignMessage(
 /**
  * Called asynchronously after an incoming message is saved.
  * Checks if AI auto-reply is enabled for this workspace/channel/conversation,
- * handles handoff keywords, waits a natural human-like delay, and sends the reply.
+ * handles handoff keywords, generates the reply, shows a realistic "typing..."
+ * indicator proportional to the reply length, and then sends the message.
  */
 export async function triggerAutoReplyIfEnabled(
   workspaceId: string,
@@ -309,27 +314,54 @@ export async function triggerAutoReplyIfEnabled(
       return;
     }
 
-    // Human-like delay before replying
-    const minSec = Math.max(1, settings.replyDelayMinSec || 3);
-    const maxSec = Math.max(minSec, settings.replyDelayMaxSec || 8);
-    const delayMs = Math.floor((minSec + Math.random() * (maxSec - minSec)) * 1000);
+    // Initial "reading" pause before starting to type
+    const minSec = Math.max(1, settings.replyDelayMinSec || 2);
+    const maxSec = Math.max(minSec, settings.replyDelayMaxSec || 5);
+    const readDelayMs = Math.floor((minSec + Math.random() * (maxSec - minSec)) * 1000);
 
     setTimeout(async () => {
       try {
-        // Re-check conversation in case human operator jumped in during delay
         const freshConv = await prisma.conversation.findFirst({
           where: { id: conversationId, workspaceId },
           include: { contact: true, account: true },
         });
         if (!freshConv || freshConv.aiEnabled === false) return;
 
+        // 1. Generate reply first so we know its exact length
         const replyText = await generateConversationReply(workspaceId, conversationId);
         if (!replyText) return;
-        await sendAiMessage(workspaceId, freshConv, replyText);
+
+        // 2. Calculate realistic human typing duration (~5.5 chars/sec, clamped 2..30 sec)
+        const typingSec = Math.round(Math.max(2, Math.min(30, replyText.length / 5.5 + 1.5)));
+
+        // 3. Tell worker to show "typing..." indicator for typingSec seconds
+        await sendWorkerCommand(freshConv.channel, {
+          type: 'chat.typing',
+          accountId: freshConv.accountId,
+          workspaceId,
+          payload: {
+            phone: freshConv.contact.phone,
+            waJid: freshConv.contact.waJid,
+            tgUserId: freshConv.contact.tgUserId,
+            maxUserId: freshConv.contact.maxUserId,
+            durationSec: typingSec,
+          },
+        });
+
+        // 4. Wait while typing, then re-check if human operator jumped in
+        await new Promise((resolve) => setTimeout(resolve, typingSec * 1000));
+
+        const stillActive = await prisma.conversation.findFirst({
+          where: { id: conversationId, workspaceId },
+          include: { contact: true, account: true },
+        });
+        if (!stillActive || stillActive.aiEnabled === false) return;
+
+        await sendAiMessage(workspaceId, stillActive, replyText);
       } catch (err) {
         console.error('[ai] Auto-reply execution failed:', err);
       }
-    }, delayMs);
+    }, readDelayMs);
   } catch (err) {
     console.error('[ai] triggerAutoReplyIfEnabled error:', err);
   }

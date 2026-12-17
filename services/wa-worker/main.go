@@ -41,10 +41,12 @@ type WorkerEvent struct {
 }
 
 type SessionEntry struct {
-	AccountID   string
-	WorkspaceID string
-	Client      *whatsmeow.Client
-	Cancel      context.CancelFunc
+	AccountID    string
+	WorkspaceID  string
+	Client       *whatsmeow.Client
+	Cancel       context.CancelFunc
+	LastMu       sync.Mutex
+	LastIncoming map[string]types.MessageID
 }
 
 type SessionMeta struct {
@@ -182,6 +184,15 @@ func (m *Manager) connectSession(rootCtx context.Context, accountID, workspaceID
 			if body == "" {
 				return
 			}
+			senderNonAD := v.Info.Sender.ToNonAD().String()
+			m.mu.RLock()
+			if se, ok := m.sessions[accountID]; ok {
+				se.LastMu.Lock()
+				se.LastIncoming[senderNonAD] = v.Info.ID
+				se.LastMu.Unlock()
+			}
+			m.mu.RUnlock()
+
 			senderPhone := "+" + v.Info.Sender.User
 			m.publish(rootCtx, WorkerEvent{
 				Type:        "message.incoming",
@@ -190,7 +201,7 @@ func (m *Manager) connectSession(rootCtx context.Context, accountID, workspaceID
 				Payload: map[string]interface{}{
 					"phone":            senderPhone,
 					"senderName":       v.Info.PushName,
-					"senderExternalId": v.Info.Sender.ToNonAD().String(),
+					"senderExternalId": senderNonAD,
 					"externalId":       v.Info.ID,
 					"body":             body,
 				},
@@ -200,10 +211,11 @@ func (m *Manager) connectSession(rootCtx context.Context, accountID, workspaceID
 
 	m.mu.Lock()
 	m.sessions[accountID] = &SessionEntry{
-		AccountID:   accountID,
-		WorkspaceID: workspaceID,
-		Client:      client,
-		Cancel:      cancel,
+		AccountID:    accountID,
+		WorkspaceID:  workspaceID,
+		Client:       client,
+		Cancel:       cancel,
+		LastIncoming: make(map[string]types.MessageID),
 	}
 	m.mu.Unlock()
 
@@ -566,6 +578,58 @@ func (m *Manager) updateProfile(ctx context.Context, cmd WorkerCommand) {
 	})
 }
 
+func (m *Manager) sendTyping(ctx context.Context, cmd WorkerCommand) {
+	phone, _ := cmd.Payload["phone"].(string)
+	waJidStr, _ := cmd.Payload["waJid"].(string)
+	durFloat, _ := cmd.Payload["durationSec"].(float64)
+	durationSec := int(durFloat)
+	if durationSec < 1 {
+		durationSec = 4
+	}
+	if durationSec > 40 {
+		durationSec = 40
+	}
+
+	m.mu.RLock()
+	entry, ok := m.sessions[cmd.AccountID]
+	m.mu.RUnlock()
+	if !ok || !entry.Client.IsConnected() {
+		return
+	}
+
+	var targetJID types.JID
+	var err error
+	if waJidStr != "" {
+		targetJID, err = types.ParseJID(waJidStr)
+	}
+	if err != nil || targetJID.User == "" {
+		digits := strings.TrimPrefix(phone, "+")
+		targetJID = types.NewJID(digits, types.DefaultUserServer)
+	}
+
+	// Mark last incoming message as read (blue checkmarks)
+	entry.LastMu.Lock()
+	lastID, hasLast := entry.LastIncoming[targetJID.ToNonAD().String()]
+	entry.LastMu.Unlock()
+	if hasLast && lastID != "" {
+		_ = entry.Client.MarkRead(ctx, []types.MessageID{lastID}, time.Now(), targetJID, targetJID)
+	}
+
+	// Send "typing..." presence every 4 seconds for durationSec
+	deadline := time.Now().Add(time.Duration(durationSec) * time.Second)
+	for time.Now().Before(deadline) {
+		_ = entry.Client.SendChatPresence(ctx, targetJID, types.ChatPresenceComposing, types.ChatPresenceMediaText)
+		rem := time.Until(deadline)
+		if rem > 4*time.Second {
+			rem = 4 * time.Second
+		}
+		if rem > 0 {
+			time.Sleep(rem)
+		}
+	}
+	_ = entry.Client.SendChatPresence(ctx, targetJID, types.ChatPresencePaused, types.ChatPresenceMediaText)
+}
+
 func extractText(msg *waE2E.Message) string {
 	if msg == nil {
 		return ""
@@ -644,6 +708,8 @@ func main() {
 				go manager.getProfile(ctx, cmd)
 			case "profile.update":
 				go manager.updateProfile(ctx, cmd)
+			case "chat.typing":
+				go manager.sendTyping(ctx, cmd)
 			}
 		}
 	}

@@ -589,6 +589,45 @@ class TelegramManager:
             print(f"[tg-worker] sync_chats error: {exc}")
 
 
+    async def send_typing(self, cmd: dict):
+        account_id = cmd["accountId"]
+        payload = cmd.get("payload") or {}
+        phone = payload.get("phone", "")
+        tg_user_id = payload.get("tgUserId")
+        duration_sec = max(1, min(40, int(payload.get("durationSec") or 4)))
+
+        state = self.sessions.get(account_id)
+        if not state or not state.client.is_connected():
+            return
+
+        try:
+            target = None
+            if tg_user_id:
+                try:
+                    target = await state.client.get_input_entity(int(tg_user_id))
+                except Exception:
+                    target = None
+            if target is None and phone:
+                try:
+                    target = await state.client.get_input_entity(phone)
+                except Exception:
+                    target = None
+            if target is None:
+                return
+
+            # Mark incoming messages as read (double checkmarks)
+            try:
+                await state.client.send_read_acknowledge(target)
+            except Exception:
+                pass
+
+            # Hold realistic "typing..." status for duration_sec
+            async with state.client.action(target, "typing"):
+                await asyncio.sleep(duration_sec)
+        except Exception as exc:
+            print(f"[tg-worker] send_typing error: {exc}")
+
+
 async def main():
     rdb = aioredis.from_url(REDIS_URL, decode_responses=True)
     manager = TelegramManager(rdb)
@@ -633,6 +672,8 @@ async def main():
                 asyncio.create_task(manager.update_profile(cmd))
             elif cmd_type == "chats.sync":
                 asyncio.create_task(manager.sync_chats(cmd))
+            elif cmd_type == "chat.typing":
+                asyncio.create_task(manager.send_typing(cmd))
         except Exception as exc:
             print(f"[tg-worker] Command handling error: {exc}")
 

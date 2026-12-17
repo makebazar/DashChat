@@ -191,11 +191,6 @@ export async function aiRoutes(app: FastifyInstance) {
       },
     ];
 
-    for (const ex of parseExamplePairs(settings.examplePairs)) {
-      llmMessages.push({ role: 'user', content: ex.user });
-      llmMessages.push({ role: 'assistant', content: ex.assistant });
-    }
-
     for (const m of body.messages || []) {
       if (m.content?.trim()) {
         llmMessages.push({ role: m.role, content: m.content.trim() });
