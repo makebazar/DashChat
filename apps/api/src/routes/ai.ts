@@ -157,7 +157,7 @@ export async function aiRoutes(app: FastifyInstance) {
           apiKey: apiKeyToUse,
           model: body.model?.trim() || saved.model,
           temperature: 0.2,
-          maxTokens: 40,
+          maxTokens: 512,
         },
         [{ role: 'user', content: 'Ответь одним словом: Работаю!' }]
       );

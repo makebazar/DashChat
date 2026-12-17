@@ -133,7 +133,14 @@ export async function callLlm(
     });
 
     const data = (await res.json().catch(() => ({}))) as {
-      choices?: Array<{ message?: { content?: string } }>;
+      choices?: Array<{
+        finish_reason?: string;
+        message?: {
+          content?: string | Array<{ type?: string; text?: string }>;
+          reasoning?: string;
+          reasoning_content?: string;
+        };
+      }>;
       model?: string;
       error?: { message?: string } | string;
     };
@@ -146,8 +153,24 @@ export async function callLlm(
       throw new Error(errMsg);
     }
 
-    const content = data.choices?.[0]?.message?.content?.trim();
+    const choice = data.choices?.[0];
+    const rawContent = choice?.message?.content;
+    let content = '';
+    if (typeof rawContent === 'string') {
+      content = rawContent.trim();
+    } else if (Array.isArray(rawContent)) {
+      content = rawContent
+        .map((p) => (typeof p?.text === 'string' ? p.text : ''))
+        .join('')
+        .trim();
+    }
+
     if (!content) {
+      if (choice?.finish_reason === 'length') {
+        throw new Error(
+          'Модель потратила все токены на внутренние размышления. Увеличьте «Макс. токенов» (например, до 1024–2048).'
+        );
+      }
       throw new Error('LLM вернула пустой ответ');
     }
 
