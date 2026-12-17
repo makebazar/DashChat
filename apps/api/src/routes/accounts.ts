@@ -7,6 +7,7 @@ import { prisma } from '../lib/prisma';
 import { requireAuth } from '../lib/auth';
 import { normalizePhone } from '../lib/phone';
 import { emitToWorkspace, sendWorkerCommand } from '../lib/worker-bridge';
+import { checkWorkspaceProxies, normalizeProxyUrl, probeProxy } from '../lib/resilience';
 
 const execFileAsync = promisify(execFile);
 
@@ -217,6 +218,7 @@ export async function accountRoutes(app: FastifyInstance) {
       where: { id: account.id },
       data: {
         status: AccountStatus.CONNECTING,
+        autoReconnect: true,
         lastError: null,
         lastQr: null,
         ...(phone ? { phone } : {}),
@@ -297,7 +299,7 @@ export async function accountRoutes(app: FastifyInstance) {
 
     const updated = await prisma.channelAccount.update({
       where: { id: account.id },
-      data: { status: AccountStatus.DISCONNECTED, lastQr: null },
+      data: { status: AccountStatus.DISCONNECTED, autoReconnect: false, lastQr: null },
     });
     emitToWorkspace(workspaceId, 'account:updated', updated);
     return updated;
@@ -317,6 +319,78 @@ export async function accountRoutes(app: FastifyInstance) {
     });
 
     await prisma.channelAccount.delete({ where: { id: account.id } });
+    return { ok: true };
+  });
+
+  // --- Backup Proxy Pool (for automatic failover) ---
+
+  app.get('/api/proxies', { preHandler: requireAuth }, async (request) => {
+    const { workspaceId } = request.auth!;
+    return prisma.proxyServer.findMany({
+      where: { workspaceId },
+      orderBy: [{ isAlive: 'desc' }, { latencyMs: 'asc' }, { createdAt: 'desc' }],
+    });
+  });
+
+  app.post('/api/proxies', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const body = (request.body as { urls?: string; url?: string; label?: string }) || {};
+    const rawLines = (body.urls || body.url || '')
+      .split(/[\r\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (rawLines.length === 0) {
+      return reply.status(400).send({ error: 'Укажите хотя бы один URL прокси (например socks5://ip:port)' });
+    }
+
+    const added = [];
+    for (const line of rawLines.slice(0, 30)) {
+      const normalized = normalizeProxyUrl(line);
+      if (!normalized) continue;
+      const probe = await probeProxy(normalized);
+      const saved = await prisma.proxyServer.upsert({
+        where: { workspaceId_url: { workspaceId, url: normalized } },
+        create: {
+          workspaceId,
+          url: normalized,
+          label: body.label?.trim() || null,
+          isAlive: probe.ok,
+          latencyMs: probe.ok ? probe.latencyMs : null,
+          country: probe.country || null,
+          failCount: probe.ok ? 0 : 1,
+          lastCheckedAt: new Date(),
+          lastError: probe.ok ? null : probe.error || 'Не отвечает',
+        },
+        update: {
+          isAlive: probe.ok,
+          latencyMs: probe.ok ? probe.latencyMs : null,
+          country: probe.country || undefined,
+          failCount: probe.ok ? 0 : { increment: 1 },
+          lastCheckedAt: new Date(),
+          lastError: probe.ok ? null : probe.error || 'Не отвечает',
+        },
+      });
+      added.push(saved);
+    }
+
+    if (added.length === 0) {
+      return reply.status(400).send({ error: 'Неверный формат прокси. Используйте socks5://ip:port' });
+    }
+    return reply.status(201).send(added);
+  });
+
+  app.post('/api/proxies/check-all', { preHandler: requireAuth }, async (request) => {
+    const { workspaceId } = request.auth!;
+    return checkWorkspaceProxies(workspaceId);
+  });
+
+  app.delete('/api/proxies/:id', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const { id } = request.params as { id: string };
+    const existing = await prisma.proxyServer.findFirst({ where: { id, workspaceId } });
+    if (!existing) return reply.status(404).send({ error: 'Прокси не найден' });
+    await prisma.proxyServer.delete({ where: { id: existing.id } });
     return { ok: true };
   });
 }

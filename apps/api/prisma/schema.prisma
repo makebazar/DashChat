@@ -78,6 +78,7 @@ model Workspace {
   conversations Conversation[]
   aiSettings    AiSettings?
   escalations   AiEscalation[]
+  proxies       ProxyServer[]
 }
 
 model AiSettings {
@@ -182,19 +183,40 @@ model ChannelAccount {
   label       String
   phone       String?
   status      AccountStatus @default(DISCONNECTED)
-  proxyUrl    String?
-  dailyLimit  Int           @default(200)
-  sentToday   Int           @default(0)
-  lastQr      String?
-  lastError   String?
-  createdAt   DateTime      @default(now())
-  updatedAt   DateTime      @updatedAt
+  proxyUrl      String?
+  autoReconnect Boolean       @default(true)
+  dailyLimit    Int           @default(200)
+  sentToday     Int           @default(0)
+  lastQr        String?
+  lastError     String?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
 
   workspace     Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   conversations Conversation[]
   messages      Message[]
 
   @@index([workspaceId, channel])
+}
+
+model ProxyServer {
+  id            String    @id @default(cuid())
+  workspaceId   String
+  url           String
+  label         String?
+  isAlive       Boolean   @default(true)
+  latencyMs     Int?
+  country       String?
+  failCount     Int       @default(0)
+  lastCheckedAt DateTime?
+  lastError     String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, url])
+  @@index([workspaceId, isAlive])
 }
 
 model Contact {

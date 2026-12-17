@@ -100,6 +100,17 @@ async function handleWorkerEvent(evt: WorkerEvent) {
         },
       });
       emitToWorkspace(workspaceId, 'account:updated', updated);
+
+      if (status === AccountStatus.CONNECTED) {
+        import('./resilience')
+          .then(({ resetAccountReconnectBackoff, flushPendingOutboxForAccount }) => {
+            resetAccountReconnectBackoff(accountId);
+            setTimeout(() => {
+              flushPendingOutboxForAccount(accountId).catch(() => {});
+            }, 2000);
+          })
+          .catch(() => {});
+      }
       break;
     }
 
@@ -356,12 +367,29 @@ async function handleWorkerEvent(evt: WorkerEvent) {
       const error = payload.error ? String(payload.error) : undefined;
 
       if (messageId) {
+        let nextStatus: MessageStatus = ok ? MessageStatus.SENT : MessageStatus.FAILED;
+        let nextError: string | null | undefined = ok ? null : error;
+
+        if (!ok && error) {
+          const { isTransientDisconnectError } = await import('./resilience');
+          if (isTransientDisconnectError(error)) {
+            const acc = await prisma.channelAccount.findUnique({
+              where: { id: accountId },
+              select: { autoReconnect: true },
+            });
+            if (acc?.autoReconnect) {
+              nextStatus = MessageStatus.PENDING;
+              nextError = 'Ожидает переподключения...';
+            }
+          }
+        }
+
         const updatedMsg = await prisma.message.update({
           where: { id: messageId },
           data: {
-            status: ok ? MessageStatus.SENT : MessageStatus.FAILED,
+            status: nextStatus,
             ...(externalId ? { externalId } : {}),
-            ...(error ? { error } : {}),
+            ...(nextError !== undefined ? { error: nextError } : {}),
           },
         });
         emitToWorkspace(workspaceId, 'message:updated', updatedMsg);

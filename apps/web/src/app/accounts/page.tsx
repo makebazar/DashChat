@@ -14,9 +14,22 @@ import {
   XCircle,
   Loader2,
   Upload,
+  RefreshCw,
 } from 'lucide-react';
 import { AppShell } from '@/components/AppShell';
 import { apiFetch, getSocket } from '@/lib/api';
+
+interface ProxyServer {
+  id: string;
+  url: string;
+  label: string | null;
+  isAlive: boolean;
+  latencyMs: number | null;
+  country: string | null;
+  failCount: number;
+  lastCheckedAt: string | null;
+  lastError: string | null;
+}
 
 interface ChannelAccount {
   id: string;
@@ -49,6 +62,11 @@ interface ProxyTestResult {
 
 export default function AccountsPage() {
   const [accounts, setAccounts] = useState<ChannelAccount[]>([]);
+  const [proxies, setProxies] = useState<ProxyServer[]>([]);
+  const [showProxyPool, setShowProxyPool] = useState(false);
+  const [newProxyUrls, setNewProxyUrls] = useState('');
+  const [addingProxies, setAddingProxies] = useState(false);
+  const [checkingProxies, setCheckingProxies] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
   const [channel, setChannel] = useState<'WHATSAPP' | 'TELEGRAM' | 'MAX'>('WHATSAPP');
   const [label, setLabel] = useState('');
@@ -87,8 +105,12 @@ export default function AccountsPage() {
   >({});
 
   const load = async () => {
-    const list = await apiFetch<ChannelAccount[]>('/api/accounts');
+    const [list, proxyList] = await Promise.all([
+      apiFetch<ChannelAccount[]>('/api/accounts'),
+      apiFetch<ProxyServer[]>('/api/proxies').catch(() => []),
+    ]);
     setAccounts(list);
+    setProxies(proxyList);
   };
 
   useEffect(() => {
@@ -335,6 +357,42 @@ export default function AccountsPage() {
     setAccounts((prev) => prev.filter((a) => a.id !== id));
   };
 
+  const handleAddProxies = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newProxyUrls.trim() || addingProxies) return;
+    setAddingProxies(true);
+    try {
+      await apiFetch<ProxyServer[]>('/api/proxies', {
+        method: 'POST',
+        body: JSON.stringify({ urls: newProxyUrls }),
+      });
+      setNewProxyUrls('');
+      const refreshed = await apiFetch<ProxyServer[]>('/api/proxies');
+      setProxies(refreshed);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Не удалось добавить прокси');
+    } finally {
+      setAddingProxies(false);
+    }
+  };
+
+  const handleCheckAllProxies = async () => {
+    setCheckingProxies(true);
+    try {
+      const updated = await apiFetch<ProxyServer[]>('/api/proxies/check-all', {
+        method: 'POST',
+      });
+      setProxies(updated);
+    } finally {
+      setCheckingProxies(false);
+    }
+  };
+
+  const handleDeleteProxy = async (id: string) => {
+    await apiFetch(`/api/proxies/${id}`, { method: 'DELETE' });
+    setProxies((prev) => prev.filter((p) => p.id !== id));
+  };
+
   const renderProxyTestBadge = (res: ProxyTestResult | null) => {
     if (!res) return null;
     if (res.ok) {
@@ -356,24 +414,124 @@ export default function AccountsPage() {
     );
   };
 
+  const aliveProxiesCount = proxies.filter((p) => p.isAlive).length;
+
   return (
     <AppShell>
       <div className="flex h-full flex-col overflow-auto p-6">
-        <div className="mb-5 flex items-center justify-between">
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-xl font-semibold text-white">Рабочие аккаунты (WhatsApp, Telegram, MAX)</h1>
             <p className="text-xs text-slate-400">
-              Подключение, настройка и проверка прокси, редактирование профиля прямо из панели
+              Авто-переподключение при обрывах, пул резервных прокси и гарантированная доставка сообщений AI
             </p>
           </div>
-          <button
-            onClick={() => setShowCreate((v) => !v)}
-            className="flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500"
-          >
-            <Plus className="h-4 w-4" />
-            Добавить аккаунт
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setShowProxyPool((v) => !v)}
+              className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-sm font-medium transition ${
+                showProxyPool
+                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                  : 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'
+              }`}
+            >
+              <Shield className="h-4 w-4 text-emerald-400" />
+              Пул прокси ({aliveProxiesCount}/{proxies.length})
+            </button>
+            <button
+              onClick={() => setShowCreate((v) => !v)}
+              className="flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500"
+            >
+              <Plus className="h-4 w-4" />
+              Добавить аккаунт
+            </button>
+          </div>
         </div>
+
+        {showProxyPool && (
+          <div className="mb-6 rounded-2xl border border-emerald-500/30 bg-[#0d1321] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                  <Shield className="h-4 w-4 text-emerald-400" />
+                  Пул резервных прокси (авто-переключение при обрыве)
+                </div>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  Watchdog проверяет прокси каждые 2 минуты. Если прокси аккаунта умрёт — система сама переключит
+                  аккаунт на живой резервный прокси, поднимет сессию без QR и доотправит все ожидающие ответы AI.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleCheckAllProxies}
+                disabled={checkingProxies || proxies.length === 0}
+                className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${checkingProxies ? 'animate-spin' : ''}`} />
+                {checkingProxies ? 'Проверка...' : 'Проверить все'}
+              </button>
+            </div>
+
+            <form onSubmit={handleAddProxies} className="flex flex-col gap-2 md:flex-row">
+              <textarea
+                rows={2}
+                value={newProxyUrls}
+                onChange={(e) => setNewProxyUrls(e.target.value)}
+                placeholder="Вставьте один или несколько прокси (каждый с новой строки):&#10;socks5://user:pass@1.2.3.4:1080"
+                className="flex-1 rounded-xl border border-slate-700 bg-slate-950 p-2.5 text-xs text-white outline-none focus:border-emerald-500"
+              />
+              <button
+                type="submit"
+                disabled={addingProxies || !newProxyUrls.trim()}
+                className="flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                {addingProxies ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+                {addingProxies ? 'Проверка и добавление...' : 'Добавить в пул'}
+              </button>
+            </form>
+
+            {proxies.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-800 p-4 text-center text-xs text-slate-500">
+                Пул пуст. Добавьте сюда 2–3 резервных SOCKS5/HTTP прокси для автоматической подстраховки аккаунтов.
+              </div>
+            ) : (
+              <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-950/70 divide-y divide-slate-800/80">
+                {proxies.map((p) => (
+                  <div key={p.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          p.isAlive ? 'bg-emerald-400' : 'bg-rose-500'
+                        }`}
+                      />
+                      <span className="truncate font-mono text-slate-200">{p.url}</span>
+                      {p.country && (
+                        <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+                          {p.country}
+                        </span>
+                      )}
+                      {p.isAlive && p.latencyMs != null && (
+                        <span className="text-[11px] text-emerald-400">{p.latencyMs} мс</span>
+                      )}
+                      {!p.isAlive && (
+                        <span className="truncate text-[11px] text-rose-400">
+                          {p.lastError || 'Не отвечает'}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteProxy(p.id)}
+                      className="shrink-0 rounded-lg p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {showCreate && (
           <form
