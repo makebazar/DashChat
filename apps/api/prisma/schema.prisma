@@ -279,6 +279,7 @@ model CampaignRecipient {
   status      RecipientStatus @default(PENDING)
   usedChannel ChannelType?
   accountId   String?
+  customText  String?
   error       String?
   sentAt      DateTime?
   createdAt   DateTime        @default(now())

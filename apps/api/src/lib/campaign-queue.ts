@@ -104,10 +104,12 @@ export function startCampaignWorker() {
         return;
       }
 
-      let text = renderTemplate(campaign.template, {
-        name: recipient.contact.name,
-        phone: recipient.contact.phone,
-      });
+      let text =
+        recipient.customText?.trim() ||
+        renderTemplate(campaign.template, {
+          name: recipient.contact.name,
+          phone: recipient.contact.phone,
+        });
 
       if (campaign.useAiRewrite) {
         const { rewriteCampaignMessage } = await import('./ai');

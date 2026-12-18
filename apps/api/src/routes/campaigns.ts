@@ -6,6 +6,8 @@ import { requireAuth } from '../lib/auth';
 import { scheduleNextCampaignStep } from '../lib/campaign-queue';
 import { emitToWorkspace } from '../lib/worker-bridge';
 
+import { normalizePhone } from '../lib/phone';
+
 const createCampaignSchema = z.object({
   name: z.string().min(1),
   template: z.string().min(1),
@@ -16,6 +18,16 @@ const createCampaignSchema = z.object({
   delayMaxSec: z.number().int().min(1).max(3600).default(45),
   contactIds: z.array(z.string()).optional(),
   tag: z.string().optional(),
+  recipients: z
+    .array(
+      z.object({
+        phone: z.string().min(5),
+        name: z.string().optional(),
+        text: z.string().optional(),
+      })
+    )
+    .max(5000)
+    .optional(),
 });
 
 export async function campaignRoutes(app: FastifyInstance) {
@@ -43,18 +55,47 @@ export async function campaignRoutes(app: FastifyInstance) {
       delayMaxSec,
       contactIds,
       tag,
+      recipients,
     } = parsed.data;
 
-    const contacts = await prisma.contact.findMany({
-      where: {
-        workspaceId,
-        ...(contactIds && contactIds.length > 0 ? { id: { in: contactIds } } : {}),
-        ...(tag ? { tags: { has: tag } } : {}),
-      },
-      select: { id: true },
-    });
+    let recipientRows: Array<{ contactId: string; customText?: string | null }> = [];
 
-    if (contacts.length === 0) {
+    if (recipients && recipients.length > 0) {
+      const seenPhones = new Set<string>();
+      for (const r of recipients) {
+        const phone = normalizePhone(r.phone);
+        if (!phone || seenPhones.has(phone)) continue;
+        seenPhones.add(phone);
+        const contact = await prisma.contact.upsert({
+          where: { workspaceId_phone: { workspaceId, phone } },
+          create: {
+            workspaceId,
+            phone,
+            name: r.name?.trim() || null,
+          },
+          update: {
+            ...(r.name?.trim() ? { name: r.name.trim() } : {}),
+          },
+          select: { id: true },
+        });
+        recipientRows.push({
+          contactId: contact.id,
+          customText: r.text?.trim() || null,
+        });
+      }
+    } else {
+      const contacts = await prisma.contact.findMany({
+        where: {
+          workspaceId,
+          ...(contactIds && contactIds.length > 0 ? { id: { in: contactIds } } : {}),
+          ...(tag ? { tags: { has: tag } } : {}),
+        },
+        select: { id: true },
+      });
+      recipientRows = contacts.map((c) => ({ contactId: c.id }));
+    }
+
+    if (recipientRows.length === 0) {
       return reply.status(400).send({ error: 'Нет контактов для создания рассылки' });
     }
 
@@ -68,10 +109,10 @@ export async function campaignRoutes(app: FastifyInstance) {
         channelPriority,
         delayMinSec,
         delayMaxSec: Math.max(delayMinSec, delayMaxSec),
-        totalCount: contacts.length,
+        totalCount: recipientRows.length,
         recipients: {
           createMany: {
-            data: contacts.map((c) => ({ contactId: c.id })),
+            data: recipientRows,
             skipDuplicates: true,
           },
         },
