@@ -16,26 +16,139 @@ export interface ProxyProbeResult {
   error?: string;
 }
 
-export function normalizeProxyUrl(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const candidate = trimmed.includes('://') ? trimmed : `socks5://${trimmed}`;
+function isValidPort(s: string): boolean {
+  if (!/^\d{1,5}$/.test(s)) return false;
+  const n = Number(s);
+  return n >= 1 && n <= 65535;
+}
+
+function looksLikeHost(s: string): boolean {
+  if (!s) return false;
+  // IPv4 or domain name (contains dot or localhost)
+  return /^(?:\d{1,3}\.){3}\d{1,3}$/.test(s) || /^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/.test(s) || s === 'localhost';
+}
+
+function encodeCred(s: string): string {
   try {
-    const parsed = new URL(candidate);
-    if (!['socks5:', 'socks5h:', 'socks4:', 'http:', 'https:'].includes(parsed.protocol)) {
+    // Avoid double-encoding if already percent-encoded
+    return encodeURIComponent(decodeURIComponent(s));
+  } catch {
+    return encodeURIComponent(s);
+  }
+}
+
+/**
+ * Universal proxy normalizer supporting:
+ * - socks5://user:pass@host:port  (standard)
+ * - socks5://host:port@user:pass  (proxy.market / reversed format)
+ * - http://... / https://... / socks4://... / socks5h://...
+ * - host:port@user:pass  /  user:pass@host:port  (without scheme)
+ * - host:port:user:pass  /  user:pass:host:port  (colon-separated)
+ * - host:port  (no auth)
+ */
+export function normalizeProxyUrl(raw: string, defaultProto: 'socks5' | 'http' = 'socks5'): string | null {
+  const trimmed = raw.trim().replace(/\s+/g, '');
+  if (!trimmed) return null;
+
+  let proto = defaultProto as string;
+  let rest = trimmed;
+
+  const protoMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(.+)$/);
+  if (protoMatch) {
+    proto = protoMatch[1].toLowerCase();
+    rest = protoMatch[2];
+    if (!['socks5', 'socks5h', 'socks4', 'http', 'https'].includes(proto)) {
       return null;
     }
-    return candidate;
+  }
+
+  // Strip trailing slash/path if pasted
+  rest = rest.replace(/\/+$/, '');
+
+  let host = '';
+  let port = '';
+  let user = '';
+  let pass = '';
+
+  if (rest.includes('@')) {
+    const atIdx = rest.lastIndexOf('@');
+    const left = rest.slice(0, atIdx);
+    const right = rest.slice(atIdx + 1);
+
+    const parsePair = (s: string): [string, string] => {
+      const i = s.indexOf(':');
+      if (i === -1) return [s, ''];
+      return [s.slice(0, i), s.slice(i + 1)];
+    };
+
+    const [l1, l2] = parsePair(left);
+    const [r1, r2] = parsePair(right);
+
+    const rightIsHostPort = looksLikeHost(r1) && isValidPort(r2);
+    const leftIsHostPort = looksLikeHost(l1) && isValidPort(l2);
+
+    if (rightIsHostPort) {
+      // Standard: user:pass@host:port
+      user = l1;
+      pass = l2;
+      host = r1;
+      port = r2;
+    } else if (leftIsHostPort) {
+      // Reversed (e.g. proxy.market): host:port@user:pass
+      host = l1;
+      port = l2;
+      user = r1;
+      pass = r2;
+    } else if (isValidPort(r2)) {
+      user = l1;
+      pass = l2;
+      host = r1;
+      port = r2;
+    } else if (isValidPort(l2)) {
+      host = l1;
+      port = l2;
+      user = r1;
+      pass = r2;
+    } else {
+      return null;
+    }
+  } else {
+    const parts = rest.split(':');
+    if (parts.length === 2 && isValidPort(parts[1])) {
+      // host:port
+      [host, port] = parts;
+    } else if (parts.length === 4) {
+      if (looksLikeHost(parts[0]) && isValidPort(parts[1])) {
+        // host:port:user:pass
+        [host, port, user, pass] = parts;
+      } else if (looksLikeHost(parts[2]) && isValidPort(parts[3])) {
+        // user:pass:host:port
+        [user, pass, host, port] = parts;
+      } else if (isValidPort(parts[1])) {
+        [host, port, user, pass] = parts;
+      } else if (isValidPort(parts[3])) {
+        [user, pass, host, port] = parts;
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+
+  if (!host || !isValidPort(port)) return null;
+
+  const auth = user ? `${encodeCred(user)}:${encodeCred(pass)}@` : '';
+  const result = `${proto}://${auth}${host}:${port}`;
+  try {
+    new URL(result);
+    return result;
   } catch {
     return null;
   }
 }
 
-export async function probeProxy(rawUrl: string): Promise<ProxyProbeResult> {
-  const normalized = normalizeProxyUrl(rawUrl);
-  if (!normalized) {
-    return { ok: false, latencyMs: 0, error: 'Неверный формат URL прокси' };
-  }
+async function runCurlProxyProbe(normalized: string): Promise<ProxyProbeResult> {
   const curlProxy = normalized.startsWith('socks5://')
     ? `socks5h://${normalized.slice(9)}`
     : normalized;
@@ -64,6 +177,32 @@ export async function probeProxy(rawUrl: string): Promise<ProxyProbeResult> {
       error: (err instanceof Error ? err.message : 'Прокси не отвечает').slice(0, 220),
     };
   }
+}
+
+export async function probeProxy(
+  rawUrl: string
+): Promise<ProxyProbeResult & { normalizedUrl?: string }> {
+  const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(rawUrl.trim());
+  const normalized = normalizeProxyUrl(rawUrl, 'socks5');
+  if (!normalized) {
+    return { ok: false, latencyMs: 0, error: 'Неверный формат URL прокси' };
+  }
+
+  const first = await runCurlProxyProbe(normalized);
+  if (first.ok || hasExplicitScheme) {
+    return { ...first, normalizedUrl: normalized };
+  }
+
+  // If user pasted host:port:user:pass without scheme and socks5 failed, auto-try HTTP
+  const httpCandidate = normalizeProxyUrl(rawUrl, 'http');
+  if (httpCandidate) {
+    const second = await runCurlProxyProbe(httpCandidate);
+    if (second.ok) {
+      return { ...second, normalizedUrl: httpCandidate };
+    }
+  }
+
+  return { ...first, normalizedUrl: normalized };
 }
 
 export function isTransientDisconnectError(error?: string | null): boolean {

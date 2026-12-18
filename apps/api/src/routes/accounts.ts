@@ -47,48 +47,19 @@ export async function accountRoutes(app: FastifyInstance) {
     const { proxyUrl } = (request.body as { proxyUrl?: string }) || {};
     const raw = (proxyUrl || '').trim();
     if (!raw) {
-      return reply.status(400).send({ ok: false, error: 'Укажите URL прокси (например socks5://ip:port)' });
-    }
-    let parsed: URL;
-    try {
-      parsed = new URL(raw);
-      if (!['socks5:', 'socks5h:', 'socks4:', 'http:', 'https:'].includes(parsed.protocol)) {
-        throw new Error('Unsupported protocol');
-      }
-    } catch {
       return reply.status(400).send({
         ok: false,
-        error: 'Неверный формат. Используйте socks5://ip:port или socks5://user:pass@ip:port',
+        error: 'Укажите прокси (например socks5://user:pass@ip:port, socks5://ip:port@user:pass или ip:port:user:pass)',
       });
     }
-
-    // Use socks5h so DNS is resolved through the proxy
-    const curlProxy = raw.startsWith('socks5://') ? `socks5h://${raw.slice(9)}` : raw;
-    const start = Date.now();
-    try {
-      const { stdout } = await execFileAsync(
-        'curl',
-        ['-sS', '-m', '12', '--proxy', curlProxy, 'https://ipinfo.io/json'],
-        { timeout: 14000 }
-      );
-      const latencyMs = Date.now() - start;
-      const info = JSON.parse(stdout) as { ip?: string; country?: string; city?: string; org?: string };
-      return {
-        ok: true,
-        ip: info.ip || '',
-        country: info.country || '',
-        city: info.city || '',
-        org: info.org || '',
-        latencyMs,
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Не удалось подключиться через прокси';
-      return {
+    const result = await probeProxy(raw);
+    if (!result.normalizedUrl) {
+      return reply.status(400).send({
         ok: false,
-        latencyMs: Date.now() - start,
-        error: msg.slice(0, 220),
-      };
+        error: 'Не удалось распознать формат прокси. Поддерживаются socks5://user:pass@host:port, host:port@user:pass, host:port:user:pass',
+      });
     }
+    return result;
   });
 
   app.post('/api/accounts', { preHandler: requireAuth }, async (request, reply) => {
@@ -98,6 +69,11 @@ export async function accountRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: parsed.error.flatten() });
     }
     const { channel, label, phone, proxyUrl, dailyLimit } = parsed.data;
+    const rawProxy = proxyUrl?.trim() || '';
+    const normalizedProxy = rawProxy ? normalizeProxyUrl(rawProxy) : null;
+    if (rawProxy && !normalizedProxy) {
+      return reply.status(400).send({ error: 'Не удалось распознать формат прокси' });
+    }
 
     const account = await prisma.channelAccount.create({
       data: {
@@ -105,7 +81,7 @@ export async function accountRoutes(app: FastifyInstance) {
         channel,
         label: label.trim(),
         phone: phone ? normalizePhone(phone) || phone.trim() : null,
-        proxyUrl: proxyUrl?.trim() || null,
+        proxyUrl: normalizedProxy,
         dailyLimit: dailyLimit ?? 200,
       },
     });
@@ -125,7 +101,19 @@ export async function accountRoutes(app: FastifyInstance) {
     if (!existing) return reply.status(404).send({ error: 'Аккаунт не найден' });
 
     const { label, phone, proxyUrl, dailyLimit, reconnect } = parsed.data;
-    const nextProxy = proxyUrl === undefined ? existing.proxyUrl : proxyUrl?.trim() || null;
+    let nextProxy = existing.proxyUrl;
+    if (proxyUrl !== undefined) {
+      const rawProxy = proxyUrl?.trim() || '';
+      if (!rawProxy) {
+        nextProxy = null;
+      } else {
+        const norm = normalizeProxyUrl(rawProxy);
+        if (!norm) {
+          return reply.status(400).send({ error: 'Не удалось распознать формат прокси' });
+        }
+        nextProxy = norm;
+      }
+    }
     const nextPhone =
       phone === undefined ? existing.phone : phone?.trim() ? normalizePhone(phone) || phone.trim() : null;
 
