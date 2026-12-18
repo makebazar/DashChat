@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log"
 	"math/rand"
+	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -22,6 +24,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"golang.org/x/net/proxy"
 	"google.golang.org/protobuf/proto"
 	_ "modernc.org/sqlite"
 )
@@ -111,6 +114,84 @@ func (m *Manager) restoreSavedSessions(ctx context.Context) {
 	}
 }
 
+// ipv4SocksDialer resolves dual-stack domains (like web.whatsapp.com) to IPv4
+// locally before dialing through SOCKS5. Many IPv4-only residential/pool proxies
+// (e.g. proxy.market) return SOCKS5 0x04 "host unreachable" when asked to connect
+// to a domain name that resolves to IPv6 or when remote DNS fails.
+type ipv4SocksDialer struct {
+	base proxy.Dialer
+}
+
+func (d *ipv4SocksDialer) dialBase(ctx context.Context, network, addr string) (net.Conn, error) {
+	if cd, ok := d.base.(proxy.ContextDialer); ok {
+		return cd.DialContext(ctx, network, addr)
+	}
+	return d.base.Dial(network, addr)
+}
+
+func (d *ipv4SocksDialer) Dial(network, addr string) (net.Conn, error) {
+	return d.DialContext(context.Background(), network, addr)
+}
+
+func (d *ipv4SocksDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err == nil && net.ParseIP(host) == nil {
+		resolveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		ips, dnsErr := net.DefaultResolver.LookupIP(resolveCtx, "ip4", host)
+		cancel()
+		if dnsErr == nil && len(ips) > 0 {
+			var lastErr error
+			for _, ip := range ips {
+				conn, dialErr := d.dialBase(ctx, "tcp4", net.JoinHostPort(ip.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			// Fallback to letting the proxy resolve the domain itself
+			if conn, dialErr := d.dialBase(ctx, network, addr); dialErr == nil {
+				return conn, nil
+			} else if lastErr != nil {
+				return nil, lastErr
+			} else {
+				return nil, dialErr
+			}
+		}
+	}
+	return d.dialBase(ctx, network, addr)
+}
+
+func configureClientProxy(client *whatsmeow.Client, proxyURL string) error {
+	trimmed := strings.TrimSpace(proxyURL)
+	if trimmed == "" {
+		return nil
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return err
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme == "socks5" || scheme == "socks5h" {
+		// Normalize socks5h -> socks5 so x/net/proxy.FromURL accepts it
+		if scheme == "socks5h" {
+			uCopy := *parsed
+			uCopy.Scheme = "socks5"
+			parsed = &uCopy
+		}
+		forward := &net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		baseDialer, err := proxy.FromURL(parsed, forward)
+		if err != nil {
+			return err
+		}
+		client.SetSOCKSProxy(&ipv4SocksDialer{base: baseDialer})
+		return nil
+	}
+	return client.SetProxyAddress(trimmed)
+}
+
 func (m *Manager) connectSession(rootCtx context.Context, accountID, workspaceID, proxyURL string) {
 	m.disconnectSession(accountID)
 
@@ -144,7 +225,7 @@ func (m *Manager) connectSession(rootCtx context.Context, accountID, workspaceID
 
 	client := whatsmeow.NewClient(deviceStore, waLog.Noop)
 	if proxyURL != "" {
-		if err := client.SetProxyAddress(proxyURL); err != nil {
+		if err := configureClientProxy(client, proxyURL); err != nil {
 			log.Printf("[wa-worker] Failed to set proxy for %s: %v", accountID, err)
 		}
 	}
