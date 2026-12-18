@@ -277,6 +277,33 @@ async function handleWorkerEvent(evt: WorkerEvent) {
 
       emitToWorkspace(workspaceId, 'message:new', { conversation, message });
 
+      // Anti-fraud emergency brake: detect MAX/TG/WA restriction notices and pause campaigns immediately
+      const isRestrictionNotice =
+        /ваш профиль временно ограничен|ограничения будут сняты|account is limited|temporarily restricted|временно ограничен/i.test(
+          body
+        );
+      if (isRestrictionNotice) {
+        console.warn(`[anti-fraud] Restriction notice detected on account ${accountId} (${channel})! Pausing campaigns.`);
+        const pausedCampaigns = await prisma.campaign.findMany({
+          where: { workspaceId, status: 'RUNNING' },
+        });
+        for (const camp of pausedCampaigns) {
+          const updatedCamp = await prisma.campaign.update({
+            where: { id: camp.id },
+            data: { status: 'PAUSED' },
+          });
+          emitToWorkspace(workspaceId, 'campaign:updated', updatedCamp);
+        }
+        const flaggedAcc = await prisma.channelAccount.update({
+          where: { id: accountId },
+          data: {
+            lastError: `Ограничение ${channel}: рассылки автоматически поставлены на паузу`,
+          },
+        });
+        emitToWorkspace(workspaceId, 'account:updated', flaggedAcc);
+        break;
+      }
+
       // Trigger AI auto-reply in background if enabled for this workspace/channel/chat
       import('./ai')
         .then(({ triggerAutoReplyIfEnabled }) =>

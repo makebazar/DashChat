@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math/rand"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -347,8 +348,8 @@ func (m *Manager) checkContacts(ctx context.Context, cmd WorkerCommand) {
 		}
 	}
 
-	// Check in chunks of 50 to avoid rate limits
-	const chunkSize = 50
+	// Check in small chunks of 25 with human-like 12-20s pauses to avoid WhatsApp rate limits
+	const chunkSize = 25
 	for i := 0; i < len(phones); i += chunkSize {
 		end := i + chunkSize
 		if end > len(phones) {
@@ -358,6 +359,7 @@ func (m *Manager) checkContacts(ctx context.Context, cmd WorkerCommand) {
 		resp, err := entry.Client.IsOnWhatsApp(ctx, chunk)
 		if err != nil {
 			log.Printf("[wa-worker] IsOnWhatsApp error: %v", err)
+			time.Sleep(30 * time.Second)
 			continue
 		}
 		results := make([]map[string]interface{}, 0, len(resp))
@@ -374,7 +376,10 @@ func (m *Manager) checkContacts(ctx context.Context, cmd WorkerCommand) {
 			WorkspaceID: cmd.WorkspaceID,
 			Payload:     map[string]interface{}{"results": results},
 		})
-		time.Sleep(1 * time.Second)
+		if end < len(phones) {
+			pauseSec := 12 + rand.Intn(9)
+			time.Sleep(time.Duration(pauseSec) * time.Second)
+		}
 	}
 }
 
@@ -506,6 +511,27 @@ func (m *Manager) sendMessage(ctx context.Context, cmd WorkerCommand) {
 		waMsg = &waE2E.Message{
 			Conversation: proto.String(body),
 		}
+	}
+
+	simulateTyping, _ := cmd.Payload["simulateTyping"].(bool)
+	typingStyle, _ := cmd.Payload["typingStyle"].(string)
+	if simulateTyping {
+		var durMs int
+		if typingStyle == "quick" {
+			durMs = 800 + rand.Intn(650)
+		} else {
+			chars := len([]rune(body))
+			durMs = (chars*75 + 1300 + rand.Intn(1200))
+			if durMs < 2200 {
+				durMs = 2200
+			}
+			if durMs > 6800 {
+				durMs = 6800
+			}
+		}
+		_ = entry.Client.SendChatPresence(ctx, targetJID, types.ChatPresenceComposing, types.ChatPresenceMediaText)
+		time.Sleep(time.Duration(durMs) * time.Millisecond)
+		_ = entry.Client.SendChatPresence(ctx, targetJID, types.ChatPresencePaused, types.ChatPresenceMediaText)
 	}
 
 	resp, err := entry.Client.SendMessage(ctx, targetJID, waMsg)

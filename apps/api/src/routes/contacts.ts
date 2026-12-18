@@ -3,7 +3,7 @@ import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma';
 import { requireAuth } from '../lib/auth';
-import { normalizePhone } from '../lib/phone';
+import { extractFirstName, normalizePhone } from '../lib/phone';
 import { redis } from '../lib/redis';
 import { emitToWorkspace, sendWorkerCommand } from '../lib/worker-bridge';
 
@@ -191,6 +191,42 @@ export async function contactRoutes(app: FastifyInstance) {
           queued[channel] = 0;
           continue;
         }
+
+        // Anti-fraud daily checker quota per account
+        const dailyCap = channel === ChannelType.WHATSAPP ? 250 : 120;
+        const todayStr = new Date().toISOString().slice(0, 10);
+        const quotaKey = `checker:daily:${account.id}:${todayStr}`;
+        const usedToday = Number((await redis.get(quotaKey)) || '0');
+        const remainingQuota = Math.max(0, dailyCap - usedToday);
+
+        if (remainingQuota <= 0) {
+          errors.push(
+            `Дневной антифрод-лимит проверки для ${channel} исчерпан (${dailyCap}/день). Продолжите завтра или подключите отдельный аккаунт.`
+          );
+          queued[channel] = 0;
+          continue;
+        }
+
+        const phonesBatch = phonesToQuery.slice(0, remainingQuota);
+        if (phonesBatch.length < phonesToQuery.length) {
+          errors.push(
+            `${channel}: в очередь взято ${phonesBatch.length} из ${phonesToQuery.length} (дневной антифрод-лимит ${dailyCap}/день)`
+          );
+        }
+
+        await redis.incrby(quotaKey, phonesBatch.length);
+        await redis.expire(quotaKey, 60 * 60 * 30);
+
+        const nameByPhone: Record<string, string> = {};
+        for (const c of contacts) {
+          const clean = extractFirstName(c.name);
+          if (clean) nameByPhone[c.phone] = clean;
+        }
+        const contactNames: Record<string, string> = {};
+        for (const p of phonesBatch) {
+          if (nameByPhone[p]) contactNames[p] = nameByPhone[p];
+        }
+
         // Reset previous false status to null while rechecking so UI shows true progress
         if (recheckFalse) {
           const resetField =
@@ -200,7 +236,7 @@ export async function contactRoutes(app: FastifyInstance) {
                 ? { hasTelegram: null }
                 : { hasMax: null };
           await prisma.contact.updateMany({
-            where: { workspaceId, phone: { in: phonesToQuery } },
+            where: { workspaceId, phone: { in: phonesBatch } },
             data: resetField,
           });
         }
@@ -208,9 +244,9 @@ export async function contactRoutes(app: FastifyInstance) {
           type: 'contacts.check',
           accountId: account.id,
           workspaceId,
-          payload: { phones: phonesToQuery },
+          payload: { phones: phonesBatch, contactNames },
         });
-        queued[channel] = phonesToQuery.length;
+        queued[channel] = phonesBatch.length;
       } else {
         queued[channel] = 0;
       }

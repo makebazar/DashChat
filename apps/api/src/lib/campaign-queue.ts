@@ -2,8 +2,15 @@ import { AccountStatus, CampaignStatus, ChannelType, MessageDirection, MessageSt
 import { Queue, Worker } from 'bullmq';
 import { prisma } from './prisma';
 import { getBullConnection } from './redis';
-import { renderTemplate } from './phone';
+import { extractFirstName, renderTemplate } from './phone';
 import { emitToWorkspace, sendWorkerCommand } from './worker-bridge';
+
+function getEffectiveWarmupLimit(account: { dailyLimit: number; createdAt: Date }): number {
+  const ageDays = (Date.now() - account.createdAt.getTime()) / (1000 * 60 * 60 * 24);
+  if (ageDays < 3) return Math.min(account.dailyLimit, 15);
+  if (ageDays < 7) return Math.min(account.dailyLimit, 35);
+  return account.dailyLimit;
+}
 
 export const campaignQueue = new Queue('campaign-send', {
   connection: getBullConnection(),
@@ -74,9 +81,9 @@ export function startCampaignWorker() {
         if (ch === ChannelType.TELEGRAM && recipient.contact.hasTelegram === false) continue;
         if (ch === ChannelType.MAX && recipient.contact.hasMax === false) continue;
 
-        // Find connected account under daily limit
+        // Find connected account under daily warm-up limit
         const candidate = connectedAccounts.find(
-          (acc) => acc.channel === ch && acc.sentToday < acc.dailyLimit
+          (acc) => acc.channel === ch && acc.sentToday < getEffectiveWarmupLimit(acc)
         );
         if (candidate) {
           chosenAccount = candidate;
@@ -187,6 +194,7 @@ export function startCampaignWorker() {
           waJid: recipient.contact.waJid,
           tgUserId: recipient.contact.tgUserId,
           maxUserId: recipient.contact.maxUserId,
+          contactName: extractFirstName(recipient.contact.name) || undefined,
           body: text,
           simulateTyping: true,
           typingStyle: 'campaign',

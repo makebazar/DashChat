@@ -336,20 +336,25 @@ class TelegramManager:
     async def check_contacts(self, cmd: dict):
         account_id = cmd["accountId"]
         workspace_id = cmd["workspaceId"]
-        phones = cmd.get("payload", {}).get("phones", [])
+        payload = cmd.get("payload") or {}
+        phones = payload.get("phones", [])
+        contact_names = payload.get("contactNames") or {}
+        cleanup_contacts = bool(payload.get("cleanupContacts", False))
         state = self.sessions.get(account_id)
         if not state or not state.client.is_connected():
             return
 
-        # Small batches + gentle pause to respect Telegram ImportContacts limits
+        # Small batches + human-like pause to respect Telegram ImportContacts anti-fraud limits
         batch_size = 15
         for i in range(0, len(phones), batch_size):
+            if not state.client.is_connected():
+                break
             batch = phones[i : i + batch_size]
             input_contacts = [
                 InputPhoneContact(
                     client_id=random.randint(1, 2**31 - 1),
                     phone=p,
-                    first_name="Check",
+                    first_name=(str(contact_names.get(p) or "").strip() or "Гость")[:40],
                     last_name="",
                 )
                 for p in batch
@@ -381,18 +386,24 @@ class TelegramManager:
 
                 await self.publish("contacts.check_result", account_id, workspace_id, {"results": results})
 
-                if users_to_delete:
+                # Keep contacts in address book by default so outgoing messages look natural (reduces PEER_FLOOD)
+                if cleanup_contacts and users_to_delete:
                     try:
                         await state.client(DeleteContactsRequest(id=users_to_delete))
                     except Exception:
                         pass
 
-                await asyncio.sleep(3)
+                if i + batch_size < len(phones):
+                    await asyncio.sleep(random.uniform(18.0, 30.0))
             except FloodWaitError as fw:
                 print(f"[tg-worker] FloodWait {fw.seconds}s on check_contacts")
-                await asyncio.sleep(min(fw.seconds, 60))
+                if fw.seconds > 120:
+                    print("[tg-worker] Stopping check_contacts early due to long FloodWait")
+                    break
+                await asyncio.sleep(fw.seconds + random.uniform(3.0, 8.0))
             except Exception as exc:
                 print(f"[tg-worker] check_contacts error: {exc}")
+                await asyncio.sleep(random.uniform(15.0, 25.0))
 
     async def send_message(self, cmd: dict):
         account_id = cmd["accountId"]
@@ -403,6 +414,9 @@ class TelegramManager:
         phone = payload.get("phone", "")
         tg_user_id = payload.get("tgUserId")
         body = payload.get("body", "")
+        contact_name = (str(payload.get("contactName") or "").strip() or "Гость")[:40]
+        simulate_typing = bool(payload.get("simulateTyping"))
+        typing_style = str(payload.get("typingStyle") or "campaign")
 
         state = self.sessions.get(account_id)
         if not state or not state.client.is_connected():
@@ -434,7 +448,7 @@ class TelegramManager:
                             InputPhoneContact(
                                 client_id=random.randint(1, 2**31 - 1),
                                 phone=phone,
-                                first_name=phone,
+                                first_name=contact_name,
                                 last_name="",
                             )
                         ]
@@ -443,6 +457,19 @@ class TelegramManager:
                 if not res.users:
                     raise ValueError("Пользователь с таким номером не найден в Telegram (или скрыт настройками приватности)")
                 target = res.users[0]
+                await asyncio.sleep(random.uniform(0.7, 1.5))
+
+            if simulate_typing and target is not None:
+                if typing_style == "quick":
+                    dur = random.uniform(0.8, 1.4)
+                else:
+                    chars = len(body or "")
+                    dur = max(2.2, min(7.5, chars / random.uniform(11.0, 15.0) + random.uniform(1.2, 2.4)))
+                try:
+                    async with state.client.action(target, "typing"):
+                        await asyncio.sleep(dur)
+                except Exception:
+                    await asyncio.sleep(min(dur, 2.0))
 
             media_b64 = payload.get("mediaBase64")
             media_name = payload.get("mediaName") or "file"

@@ -3,13 +3,19 @@ import base64
 import json
 import os
 import random
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Set
 
 import redis.asyncio as aioredis
 from pymax import ExtraConfig, File, Message, Photo, QrAuthFlow, WebClient
+
+try:
+    from pymax.types.domain import ContactInfo
+except Exception:
+    ContactInfo = None
 
 try:
     from pymax.protocol import Opcode
@@ -103,6 +109,7 @@ class SessionState:
         self.my_id: Optional[int] = None
         self.last_incoming: Dict[str, tuple[int, str]] = {}
         self.phone_to_user_id: Dict[str, int] = {}
+        self.added_contacts: Set[int] = set()
         self.typing_tasks: Dict[int, asyncio.Task] = {}
         self.typing_payload_mode: str = "with_type"
         self.last_online_ping: float = 0.0
@@ -330,91 +337,128 @@ class MaxManager:
     async def check_contacts(self, cmd: dict):
         account_id = cmd["accountId"]
         workspace_id = cmd["workspaceId"]
-        phones = cmd.get("payload", {}).get("phones", [])
+        payload = cmd.get("payload") or {}
+        phones = payload.get("phones", [])
+        contact_names = payload.get("contactNames") or {}
         state = self.sessions.get(account_id)
         if not state or not state.client.is_connected:
             print(f"[max-worker] check_contacts skipped: account {account_id} not connected")
             return
 
+        def norm10(val: object) -> str:
+            digits = re.sub(r"\D", "", str(val or ""))
+            return digits[-10:] if len(digits) >= 10 else digits
+
+        # Preferred anti-fraud path: batch phonebook sync (Opcode.SYNC / import_contacts)
+        if ContactInfo is not None and hasattr(state.client, "import_contacts"):
+            batch_size = 15
+            consecutive_errors = 0
+            for start_idx in range(0, len(phones), batch_size):
+                if not state.client.is_connected:
+                    print(f"[max-worker] check_contacts stopped early at {start_idx}/{len(phones)}: disconnected")
+                    break
+
+                batch = phones[start_idx : start_idx + batch_size]
+                infos = [
+                    ContactInfo(
+                        phone=p,
+                        first_name=(str(contact_names.get(p) or "").strip() or "Гость")[:40],
+                    )
+                    for p in batch
+                ]
+
+                attempts = 0
+                stop_all = False
+                while attempts < 3:
+                    attempts += 1
+                    try:
+                        users = await state.client.import_contacts(infos)
+                        consecutive_errors = 0
+                        found_by_10: Dict[str, object] = {}
+                        for u in users or []:
+                            u_phone = getattr(u, "phone", None)
+                            u_id = getattr(u, "id", None)
+                            if u_id:
+                                state.added_contacts.add(int(u_id))
+                            if u_phone and u_id:
+                                k10 = norm10(u_phone)
+                                if k10:
+                                    found_by_10[k10] = u
+                                    state.phone_to_user_id[normalize_max_phone(u_phone)] = int(u_id)
+
+                        results = []
+                        for p in batch:
+                            u = found_by_10.get(norm10(p))
+                            if u and getattr(u, "id", None):
+                                results.append(
+                                    {
+                                        "phone": p,
+                                        "exists": True,
+                                        "externalId": str(u.id),
+                                    }
+                                )
+                            else:
+                                results.append({"phone": p, "exists": False})
+
+                        await self.publish(
+                            "contacts.check_result",
+                            account_id,
+                            workspace_id,
+                            {"results": results},
+                        )
+                        break
+                    except Exception as exc:
+                        consecutive_errors += 1
+                        print(
+                            f"[max-worker] import_contacts batch error at {start_idx} "
+                            f"(attempt {attempts}, consecutive={consecutive_errors}): {exc}"
+                        )
+                        if consecutive_errors >= 3:
+                            print(
+                                f"[max-worker] Stopping check_contacts at {start_idx}/{len(phones)} "
+                                f"due to repeated errors (remaining phones left untouched)"
+                            )
+                            stop_all = True
+                            break
+                        backoff = 35 * (2 ** (consecutive_errors - 1))
+                        await asyncio.sleep(backoff)
+
+                if stop_all:
+                    break
+
+                if start_idx + batch_size < len(phones):
+                    pause = random.uniform(22.0, 38.0)
+                    print(f"[max-worker] Synced batch of {len(batch)} contacts, cooling down {pause:.1f}s...")
+                    await asyncio.sleep(pause)
+            return
+
+        # Fallback if ContactInfo is unavailable
         results = []
         consecutive_errors = 0
-        checked_in_window = 0
-
         for idx, p in enumerate(phones):
             if not state.client.is_connected:
-                print(f"[max-worker] check_contacts stopped early at {idx}/{len(phones)}: disconnected")
                 break
-
-            attempts = 0
-            stop_all = False
-
-            while attempts < 3:
-                attempts += 1
-                try:
-                    user = await state.client.search_by_phone(p)
-                    consecutive_errors = 0
-                    if user and getattr(user, "id", None):
-                        results.append(
-                            {
-                                "phone": p,
-                                "exists": True,
-                                "externalId": str(user.id),
-                            }
-                        )
-                    else:
-                        results.append({"phone": p, "exists": False})
-                    break
-                except Exception as exc:
-                    err_str = str(exc).lower()
-                    # Only treat explicit "not found" responses as genuinely absent
-                    is_not_found = (
-                        "not found" in err_str
-                        or "not_found" in err_str
-                        or "contact.not.found" in err_str
-                        or "user.not.found" in err_str
-                        or "invalid phone" in err_str
-                        or "phone.invalid" in err_str
-                    )
-                    if is_not_found:
-                        consecutive_errors = 0
-                        results.append({"phone": p, "exists": False})
-                        break
-
-                    # Rate limit / flood / temporary error: NEVER mark exists=False!
+            try:
+                user = await state.client.search_by_phone(p)
+                consecutive_errors = 0
+                if user and getattr(user, "id", None):
+                    results.append({"phone": p, "exists": True, "externalId": str(user.id)})
+                else:
+                    results.append({"phone": p, "exists": False})
+            except Exception as exc:
+                err_str = str(exc).lower()
+                if "not found" in err_str or "not_found" in err_str or "invalid" in err_str:
+                    results.append({"phone": p, "exists": False})
+                else:
                     consecutive_errors += 1
-                    print(
-                        f"[max-worker] search_by_phone error for {p} "
-                        f"(attempt {attempts}, consecutive={consecutive_errors}): {exc}"
-                    )
-
-                    if consecutive_errors >= 4:
-                        print(
-                            f"[max-worker] Stopping check_contacts at {idx}/{len(phones)} "
-                            f"due to repeated rate-limit/errors (remaining phones left untouched)"
-                        )
-                        stop_all = True
+                    if consecutive_errors >= 3:
                         break
-
-                    backoff = 30 * (2 ** (consecutive_errors - 1))  # 30s, 60s, 120s
-                    print(f"[max-worker] Backing off {backoff}s before retry...")
-                    await asyncio.sleep(backoff)
-
+                    await asyncio.sleep(40)
             if len(results) >= 5:
                 await self.publish("contacts.check_result", account_id, workspace_id, {"results": results})
                 results = []
-
-            if stop_all:
-                break
-
-            checked_in_window += 1
-            if checked_in_window >= 15 and idx < len(phones) - 1:
-                checked_in_window = 0
-                pause = random.uniform(15.0, 22.0)
-                print(f"[max-worker] Checked 15 phones, cooling down {pause:.1f}s...")
-                await asyncio.sleep(pause)
-            elif idx < len(phones) - 1:
-                await asyncio.sleep(random.uniform(2.5, 4.5))
-
+            if idx < len(phones) - 1:
+                await asyncio.sleep(random.uniform(5.0, 9.0))
         if results:
             await self.publish("contacts.check_result", account_id, workspace_id, {"results": results})
 
@@ -629,6 +673,19 @@ class MaxManager:
 
             # Stop any background typing task for this chat before sending
             self._cancel_typing(state, chat_id)
+
+            # Behave like a human admin: add new recipient to contacts before messaging first
+            if (
+                target_user_id not in state.added_contacts
+                and str(target_user_id) not in state.last_incoming
+                and hasattr(state.client, "add_contact")
+            ):
+                try:
+                    await state.client.add_contact(target_user_id)
+                    state.added_contacts.add(target_user_id)
+                    await asyncio.sleep(random.uniform(0.7, 1.4))
+                except Exception:
+                    state.added_contacts.add(target_user_id)
 
             media_b64 = payload.get("mediaBase64")
             media_name = payload.get("mediaName") or "file"
