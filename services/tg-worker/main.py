@@ -47,6 +47,9 @@ class SessionState:
         self.client = client
         self.phone = phone
         self.phone_code_hash: Optional[str] = None
+        self.seen_msg_keys: set = set()
+        self.last_seen_id_by_peer: Dict[int, int] = {}
+        self.baseline_msg_id: int = 0
 
 
 class TelegramManager:
@@ -81,6 +84,108 @@ class TelegramManager:
             encoding="utf-8",
         )
 
+    async def _emit_incoming_message(self, state: SessionState, msg, sender=None, source: str = "push"):
+        try:
+            msg_id = getattr(msg, "id", None)
+            if not msg_id:
+                return
+            if getattr(msg, "out", False):
+                return
+
+            text = getattr(msg, "raw_text", None) or getattr(msg, "message", None) or ""
+            has_photo = bool(getattr(msg, "photo", None))
+            has_doc = bool(getattr(msg, "document", None))
+            if not text and not has_photo and not has_doc:
+                return
+
+            if sender is None:
+                try:
+                    sender = await msg.get_sender()
+                except Exception as exc:
+                    print(f"[tg-worker] get_sender error: {exc}")
+
+            if sender is not None:
+                if getattr(sender, "bot", False) or getattr(sender, "is_self", False):
+                    return
+
+            sender_id = (
+                getattr(sender, "id", None)
+                or getattr(msg, "sender_id", None)
+                or getattr(msg, "chat_id", None)
+            )
+            if not sender_id or int(sender_id) == 777000:
+                return
+            sender_id = int(sender_id)
+
+            msg_key = (sender_id, int(msg_id))
+            if msg_key in state.seen_msg_keys:
+                return
+            state.seen_msg_keys.add(msg_key)
+            if len(state.seen_msg_keys) > 2000:
+                state.seen_msg_keys = set(list(state.seen_msg_keys)[-1000:])
+            state.last_seen_id_by_peer[sender_id] = max(
+                state.last_seen_id_by_peer.get(sender_id, 0), int(msg_id)
+            )
+            state.baseline_msg_id = max(state.baseline_msg_id, int(msg_id))
+
+            media_b64 = None
+            media_mime = None
+            media_name = None
+            if has_photo or has_doc:
+                try:
+                    file_size = getattr(getattr(msg, "file", None), "size", 0) or 0
+                    if file_size <= 8 * 1024 * 1024:
+                        raw_bytes = await msg.download_media(file=bytes)
+                        if isinstance(raw_bytes, (bytes, bytearray)) and len(raw_bytes) > 0:
+                            media_b64 = base64.b64encode(raw_bytes).decode("ascii")
+                            if has_photo:
+                                media_mime = "image/jpeg"
+                                media_name = "photo.jpg"
+                            else:
+                                fobj = getattr(msg, "file", None)
+                                media_mime = getattr(fobj, "mime_type", None) or "application/octet-stream"
+                                ext = getattr(fobj, "ext", None) or ""
+                                media_name = getattr(fobj, "name", None) or f"file{ext}"
+                except Exception as exc:
+                    print(f"[tg-worker] Failed to download incoming media: {exc}")
+
+            if not text and not media_b64:
+                return
+
+            phone = getattr(sender, "phone", None) if sender else None
+            if phone and not phone.startswith("+"):
+                phone = "+" + phone
+            if not phone:
+                phone = f"tg:{sender_id}"
+
+            sender_name = ""
+            if sender:
+                sender_name = " ".join(
+                    filter(None, [getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])
+                ).strip() or getattr(sender, "username", "") or ""
+
+            payload = {
+                "phone": phone,
+                "senderName": sender_name or phone,
+                "senderExternalId": str(sender_id),
+                "externalId": str(msg_id),
+                "body": text,
+            }
+            if media_b64:
+                payload["mediaBase64"] = media_b64
+                payload["mediaMime"] = media_mime
+                payload["mediaName"] = media_name
+
+            print(f"[tg-worker] Incoming msg ({source}) from {phone} (id={sender_id}, msg={msg_id}): {text[:80]}")
+            await self.publish(
+                "message.incoming",
+                state.account_id,
+                state.workspace_id,
+                payload,
+            )
+        except Exception as exc:
+            print(f"[tg-worker] _emit_incoming_message error: {exc}")
+
     def _attach_incoming_handler(self, state: SessionState):
         @state.client.on(events.MessageRead(outbox=True))
         async def on_message_read(event):
@@ -103,109 +208,113 @@ class TelegramManager:
             try:
                 if not event.is_private:
                     return
-                text = event.raw_text or ""
-                has_photo = bool(event.photo)
-                has_doc = bool(event.document)
-                if not text and not has_photo and not has_doc:
-                    return
-
-                media_b64 = None
-                media_mime = None
-                media_name = None
-                if has_photo or has_doc:
-                    try:
-                        file_size = getattr(getattr(event, "file", None), "size", 0) or 0
-                        if file_size <= 8 * 1024 * 1024:
-                            raw_bytes = await event.download_media(file=bytes)
-                            if isinstance(raw_bytes, (bytes, bytearray)) and len(raw_bytes) > 0:
-                                media_b64 = base64.b64encode(raw_bytes).decode("ascii")
-                                if has_photo:
-                                    media_mime = "image/jpeg"
-                                    media_name = "photo.jpg"
-                                else:
-                                    fobj = getattr(event, "file", None)
-                                    media_mime = getattr(fobj, "mime_type", None) or "application/octet-stream"
-                                    ext = getattr(fobj, "ext", None) or ""
-                                    media_name = getattr(fobj, "name", None) or f"file{ext}"
-                    except Exception as exc:
-                        print(f"[tg-worker] Failed to download incoming media: {exc}")
-
-                if not text and not media_b64:
-                    return
-
-                sender = None
-                try:
-                    sender = await event.get_sender()
-                except Exception as exc:
-                    print(f"[tg-worker] get_sender error: {exc}")
-
-                sender_id = getattr(sender, "id", None) or getattr(event, "sender_id", None) or getattr(event, "chat_id", None)
-                if not sender_id:
-                    print(f"[tg-worker] Dropping incoming msg {event.id}: no sender_id")
-                    return
-
-                phone = getattr(sender, "phone", None) if sender else None
-                if phone and not phone.startswith("+"):
-                    phone = "+" + phone
-                if not phone:
-                    phone = f"tg:{sender_id}"
-
-                sender_name = ""
-                if sender:
-                    sender_name = " ".join(
-                        filter(None, [getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])
-                    ).strip() or getattr(sender, "username", "") or ""
-
-                payload = {
-                    "phone": phone,
-                    "senderName": sender_name or phone,
-                    "senderExternalId": str(sender_id),
-                    "externalId": str(event.id),
-                    "body": text,
-                }
-                if media_b64:
-                    payload["mediaBase64"] = media_b64
-                    payload["mediaMime"] = media_mime
-                    payload["mediaName"] = media_name
-
-                print(f"[tg-worker] Incoming msg from {phone} (id={sender_id}): {text[:80]}")
-                await self.publish(
-                    "message.incoming",
-                    state.account_id,
-                    state.workspace_id,
-                    payload,
-                )
+                await self._emit_incoming_message(state, event, source="push")
             except Exception as exc:
                 print(f"[tg-worker] on_new_message unhandled error: {exc}")
 
-        # Keep MTProto updates alive over SOCKS5 proxy so messages from brand-new contacts always arrive
-        async def _keepalive_updates():
+        # Reliable fallback poller + keepalive over rotating SOCKS5 proxies (covers main + archived folders)
+        async def _poll_incoming_loop():
+            seeded = False
             while state.account_id in self.sessions and self.sessions[state.account_id] is state:
                 try:
-                    if state.client.is_connected():
-                        await state.client.catch_up()
-                except Exception as exc:
-                    print(f"[tg-worker] catch_up error: {exc}")
-                await asyncio.sleep(20)
+                    if not state.client.is_connected():
+                        try:
+                            await state.client.connect()
+                        except Exception as exc:
+                            print(f"[tg-worker] reconnect error ({state.account_id}): {exc}")
+                            await asyncio.sleep(8)
+                            continue
 
-        asyncio.create_task(_keepalive_updates())
+                    all_dialogs = []
+                    for folder_id, lim in ((0, 25), (1, 15)):
+                        try:
+                            ds = await state.client.get_dialogs(limit=lim, folder=folder_id)
+                            all_dialogs.extend(ds)
+                        except Exception as exc:
+                            if folder_id == 0:
+                                print(f"[tg-worker] get_dialogs error ({state.account_id}): {exc}")
+
+                    if not seeded:
+                        for d in all_dialogs:
+                            if not d.is_user:
+                                continue
+                            entity = d.entity
+                            last_msg = d.message
+                            if entity and last_msg:
+                                state.last_seen_id_by_peer[int(entity.id)] = max(
+                                    state.last_seen_id_by_peer.get(int(entity.id), 0), int(last_msg.id)
+                                )
+                                state.baseline_msg_id = max(state.baseline_msg_id, int(last_msg.id))
+                        seeded = True
+                        print(
+                            f"[tg-worker] Seeded incoming poller for {state.account_id} "
+                            f"({len(state.last_seen_id_by_peer)} dialogs, baseline={state.baseline_msg_id})"
+                        )
+                    else:
+                        for d in all_dialogs:
+                            if not d.is_user:
+                                continue
+                            entity = d.entity
+                            if not entity or getattr(entity, "bot", False) or getattr(entity, "is_self", False):
+                                continue
+                            peer_id = int(entity.id)
+                            if peer_id == 777000:
+                                continue
+                            last_msg = d.message
+                            if not last_msg:
+                                continue
+                            last_id = int(last_msg.id)
+                            prev_id = state.last_seen_id_by_peer.get(peer_id, state.baseline_msg_id)
+                            if last_id <= prev_id:
+                                continue
+
+                            if getattr(last_msg, "out", False):
+                                state.last_seen_id_by_peer[peer_id] = last_id
+                                state.baseline_msg_id = max(state.baseline_msg_id, last_id)
+                                continue
+
+                            try:
+                                recent = await state.client.get_messages(entity, limit=5, min_id=prev_id)
+                                for m in reversed(list(recent)):
+                                    if not getattr(m, "out", False):
+                                        await self._emit_incoming_message(state, m, sender=entity, source="poll")
+                            except Exception as exc:
+                                print(f"[tg-worker] poll get_messages error ({peer_id}): {exc}")
+                                await self._emit_incoming_message(state, last_msg, sender=entity, source="poll")
+
+                            state.last_seen_id_by_peer[peer_id] = max(
+                                state.last_seen_id_by_peer.get(peer_id, 0), last_id
+                            )
+                            state.baseline_msg_id = max(state.baseline_msg_id, last_id)
+                except Exception as exc:
+                    print(f"[tg-worker] poll loop error ({state.account_id}): {exc}")
+                await asyncio.sleep(6)
+
+        asyncio.create_task(_poll_incoming_loop())
 
     async def restore_saved_sessions(self):
         if not TG_API_ID or not TG_API_HASH:
             print("[tg-worker] TG_API_ID / TG_API_HASH not set, skipping restore")
             return
+        tasks = []
         for meta_file in DATA_DIR.glob("*.meta.json"):
             try:
                 meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                await self.connect_session(
-                    meta["accountId"],
-                    meta["workspaceId"],
-                    meta.get("phone", ""),
-                    meta.get("proxyUrl"),
-                    restore_only=True,
+                tasks.append(
+                    asyncio.create_task(
+                        self.connect_session(
+                            meta["accountId"],
+                            meta["workspaceId"],
+                            meta.get("phone", ""),
+                            meta.get("proxyUrl"),
+                            restore_only=True,
+                        )
+                    )
                 )
             except Exception as exc:
                 print(f"[tg-worker] Restore error for {meta_file.name}: {exc}")
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def connect_session(
         self,
@@ -240,6 +349,7 @@ class TelegramManager:
                 me = await client.get_me()
                 self._attach_incoming_handler(state)
                 my_phone = f"+{me.phone}" if me.phone else phone
+                print(f"[tg-worker] Connected session {account_id} ({my_phone})")
                 await self.publish(
                     "session.status",
                     account_id,
