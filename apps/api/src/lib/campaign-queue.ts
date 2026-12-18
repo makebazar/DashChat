@@ -1,7 +1,7 @@
 import { AccountStatus, CampaignStatus, ChannelType, MessageDirection, MessageStatus, RecipientStatus } from '@prisma/client';
 import { Queue, Worker } from 'bullmq';
 import { prisma } from './prisma';
-import { getBullConnection } from './redis';
+import { getBullConnection, redis } from './redis';
 import { extractFirstName, renderTemplate } from './phone';
 import { emitToWorkspace, sendWorkerCommand } from './worker-bridge';
 
@@ -72,10 +72,32 @@ export function startCampaignWorker() {
         orderBy: { sentToday: 'asc' },
       });
 
+      // Step 0 (anti-fraud): Prefer a channel where the guest already replied to us before.
+      // Messaging an existing active thread has near-zero spam/ban risk.
+      const existingActiveConvs = await prisma.conversation.findMany({
+        where: {
+          workspaceId,
+          contactId: recipient.contact.id,
+          channel: { in: campaign.channelPriority },
+          messages: { some: { direction: MessageDirection.INCOMING } },
+        },
+        orderBy: { lastMessageAt: 'desc' },
+        select: { channel: true },
+        take: 3,
+      });
+
+      const orderedChannels: ChannelType[] = [];
+      for (const c of existingActiveConvs) {
+        if (!orderedChannels.includes(c.channel)) orderedChannels.push(c.channel);
+      }
+      for (const ch of campaign.channelPriority) {
+        if (!orderedChannels.includes(ch)) orderedChannels.push(ch);
+      }
+
       let chosenAccount: (typeof connectedAccounts)[number] | null = null;
       let chosenChannel: ChannelType | null = null;
 
-      for (const ch of campaign.channelPriority) {
+      for (const ch of orderedChannels) {
         // Respect known check results: skip if explicitly false
         if (ch === ChannelType.WHATSAPP && recipient.contact.hasWhatsApp === false) continue;
         if (ch === ChannelType.TELEGRAM && recipient.contact.hasTelegram === false) continue;
@@ -181,6 +203,9 @@ export function startCampaignWorker() {
         }),
       ]);
 
+      await redis.sadd(`campaign:tried:${recipient.id}`, chosenChannel);
+      await redis.expire(`campaign:tried:${recipient.id}`, 60 * 60 * 24);
+
       emitToWorkspace(workspaceId, 'message:new', { conversation, message });
 
       await sendWorkerCommand(chosenChannel, {
@@ -219,4 +244,211 @@ export function startCampaignWorker() {
 
   console.log('[campaign-queue] BullMQ campaign worker started');
   return worker;
+}
+
+/**
+ * Automatic cascade fallback when a campaign message fails to deliver on one channel
+ * (e.g. Telegram phone hidden / not registered).
+ * - Cleans up the failed message and deletes the conversation if it has no other messages.
+ * - Refunds sentToday on the failed account.
+ * - Waits an anti-fraud jitter delay (3.5-7.5s) before trying the next channel in priority.
+ */
+export async function fallbackCampaignRecipient(opts: {
+  workspaceId: string;
+  recipientId: string;
+  failedMessageId?: string;
+  failedAccountId: string;
+  failedChannel: ChannelType;
+}): Promise<boolean> {
+  const { workspaceId, recipientId, failedMessageId, failedAccountId, failedChannel } = opts;
+
+  const rec = await prisma.campaignRecipient.findUnique({
+    where: { id: recipientId },
+    include: {
+      contact: true,
+      campaign: true,
+    },
+  });
+  if (!rec || !rec.campaign || !rec.contact) return false;
+  if (rec.campaign.status === CampaignStatus.PAUSED) {
+    return false;
+  }
+
+  const triedKey = `campaign:tried:${recipientId}`;
+  await redis.sadd(triedKey, failedChannel);
+  await redis.expire(triedKey, 60 * 60 * 24);
+  const triedSet = new Set(await redis.smembers(triedKey));
+
+  const connectedAccounts = await prisma.channelAccount.findMany({
+    where: {
+      workspaceId,
+      status: AccountStatus.CONNECTED,
+    },
+    orderBy: { sentToday: 'asc' },
+  });
+
+  let nextAccount: (typeof connectedAccounts)[number] | null = null;
+  let nextChannel: ChannelType | null = null;
+
+  for (const ch of rec.campaign.channelPriority) {
+    if (triedSet.has(ch)) continue;
+    if (ch === ChannelType.WHATSAPP && rec.contact.hasWhatsApp === false) continue;
+    if (ch === ChannelType.TELEGRAM && rec.contact.hasTelegram === false) continue;
+    if (ch === ChannelType.MAX && rec.contact.hasMax === false) continue;
+
+    const candidate = connectedAccounts.find(
+      (acc) => acc.channel === ch && acc.sentToday < getEffectiveWarmupLimit(acc)
+    );
+    if (candidate) {
+      nextAccount = candidate;
+      nextChannel = ch;
+      break;
+    }
+  }
+
+  if (!nextAccount || !nextChannel) {
+    return false;
+  }
+
+  // Capture exact message text before deleting the failed message
+  let text =
+    rec.customText?.trim() ||
+    renderTemplate(rec.campaign.template, {
+      name: rec.contact.name,
+      phone: rec.contact.phone,
+    });
+
+  if (failedMessageId) {
+    const failedMsg = await prisma.message.findUnique({
+      where: { id: failedMessageId },
+      select: { id: true, body: true, conversationId: true },
+    });
+    if (failedMsg) {
+      if (failedMsg.body?.trim()) text = failedMsg.body;
+      await prisma.message.delete({ where: { id: failedMsg.id } }).catch(() => {});
+
+      // Delete the failed conversation if it has no other messages left
+      const remaining = await prisma.message.findFirst({
+        where: { conversationId: failedMsg.conversationId },
+        orderBy: { createdAt: 'desc' },
+        select: { body: true, createdAt: true },
+      });
+      if (!remaining) {
+        await prisma.conversation
+          .delete({ where: { id: failedMsg.conversationId } })
+          .catch(() => {});
+        emitToWorkspace(workspaceId, 'conversation:deleted', {
+          conversationId: failedMsg.conversationId,
+        });
+      } else {
+        await prisma.conversation
+          .update({
+            where: { id: failedMsg.conversationId },
+            data: {
+              lastMessage: remaining.body.slice(0, 200),
+              lastMessageAt: remaining.createdAt,
+            },
+          })
+          .catch(() => {});
+      }
+    }
+  }
+
+  // Refund daily counter on the failed account
+  await prisma.channelAccount
+    .updateMany({
+      where: { id: failedAccountId, sentToday: { gt: 0 } },
+      data: { sentToday: { decrement: 1 } },
+    })
+    .catch(() => {});
+
+  // Mark next channel as tried immediately to prevent race conditions
+  await redis.sadd(triedKey, nextChannel);
+  await redis.expire(triedKey, 60 * 60 * 24);
+
+  const chosenAccount = nextAccount;
+  const chosenChannel = nextChannel;
+
+  // Anti-fraud jitter delay (3.5 - 7.5 sec) before sending on the fallback messenger
+  const jitterMs = Math.floor(3500 + Math.random() * 4000);
+  setTimeout(async () => {
+    try {
+      const conversation = await prisma.conversation.upsert({
+        where: {
+          workspaceId_contactId_channel_accountId: {
+            workspaceId,
+            contactId: rec.contact.id,
+            channel: chosenChannel,
+            accountId: chosenAccount.id,
+          },
+        },
+        create: {
+          workspaceId,
+          contactId: rec.contact.id,
+          accountId: chosenAccount.id,
+          channel: chosenChannel,
+          lastMessage: text.slice(0, 200),
+          lastMessageAt: new Date(),
+        },
+        update: {
+          lastMessage: text.slice(0, 200),
+          lastMessageAt: new Date(),
+        },
+        include: {
+          contact: true,
+          account: { select: { id: true, label: true, channel: true, phone: true } },
+        },
+      });
+
+      const message = await prisma.message.create({
+        data: {
+          conversationId: conversation.id,
+          accountId: chosenAccount.id,
+          direction: MessageDirection.OUTGOING,
+          body: text,
+          status: MessageStatus.PENDING,
+        },
+      });
+
+      await prisma.$transaction([
+        prisma.campaignRecipient.update({
+          where: { id: recipientId },
+          data: {
+            status: RecipientStatus.QUEUED,
+            usedChannel: chosenChannel,
+            accountId: chosenAccount.id,
+            error: null,
+          },
+        }),
+        prisma.channelAccount.update({
+          where: { id: chosenAccount.id },
+          data: { sentToday: { increment: 1 } },
+        }),
+      ]);
+
+      emitToWorkspace(workspaceId, 'message:new', { conversation, message });
+
+      await sendWorkerCommand(chosenChannel, {
+        type: 'message.send',
+        accountId: chosenAccount.id,
+        workspaceId,
+        payload: {
+          messageId: message.id,
+          recipientId,
+          phone: rec.contact.phone,
+          waJid: rec.contact.waJid,
+          tgUserId: rec.contact.tgUserId,
+          maxUserId: rec.contact.maxUserId,
+          contactName: extractFirstName(rec.contact.name) || undefined,
+          body: text,
+          simulateTyping: true,
+          typingStyle: 'campaign',
+        },
+      });
+    } catch (err) {
+      console.error('[campaign-queue] Fallback send failed:', err);
+    }
+  }, jitterMs);
+
+  return true;
 }

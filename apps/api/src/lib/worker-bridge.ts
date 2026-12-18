@@ -395,24 +395,88 @@ async function handleWorkerEvent(evt: WorkerEvent) {
       const externalId = payload.externalId ? String(payload.externalId) : undefined;
       const error = payload.error ? String(payload.error) : undefined;
 
-      if (messageId) {
-        let nextStatus: MessageStatus = ok ? MessageStatus.SENT : MessageStatus.FAILED;
-        let nextError: string | null | undefined = ok ? null : error;
+      // Classify recipient-side unreachability vs account-side restrictions (anti-fraud)
+      const errLower = (error || '').toLowerCase();
+      const isAccountError =
+        /flood|spam|banned|blocked|restricted|429|proxy|timeout|disconnect|reconnect|socket|network|econn/i.test(
+          errLower
+        );
+      const isRecipientUnreachable =
+        !ok &&
+        !isAccountError &&
+        /not registered|not found|not on whatsapp|privacy|hidden|phone_not_occupied|peer_id_invalid|user_privacy|user is deactivated|not exist|cannot find|не найден|скрыт|нет в whatsapp|нет в telegram|нет в max|не зарегистрирован|cannot write/i.test(
+          errLower
+        );
 
-        if (!ok && error) {
-          const { isTransientDisconnectError } = await import('./resilience');
-          if (isTransientDisconnectError(error)) {
-            const acc = await prisma.channelAccount.findUnique({
-              where: { id: accountId },
-              select: { autoReconnect: true },
-            });
-            if (acc?.autoReconnect) {
-              nextStatus = MessageStatus.PENDING;
-              nextError = 'Ожидает переподключения...';
-            }
+      let nextStatus: MessageStatus = ok ? MessageStatus.SENT : MessageStatus.FAILED;
+      let nextError: string | null | undefined = ok ? null : error;
+
+      if (!ok && error) {
+        const { isTransientDisconnectError } = await import('./resilience');
+        if (isTransientDisconnectError(error)) {
+          const acc = await prisma.channelAccount.findUnique({
+            where: { id: accountId },
+            select: { autoReconnect: true },
+          });
+          if (acc?.autoReconnect) {
+            nextStatus = MessageStatus.PENDING;
+            nextError = 'Ожидает переподключения...';
           }
         }
+      }
 
+      // Passive channel availability learning (saves checker quota & avoids anti-fraud)
+      if (messageId && (ok || isRecipientUnreachable)) {
+        const msgWithContact = await prisma.message.findUnique({
+          where: { id: messageId },
+          select: {
+            conversation: {
+              select: { contactId: true, contact: { select: { phone: true } } },
+            },
+          },
+        });
+        const cId = msgWithContact?.conversation?.contactId;
+        const cPhone = msgWithContact?.conversation?.contact?.phone;
+        if (cId) {
+          const flagVal = ok ? true : false;
+          const flagData =
+            channel === ChannelType.WHATSAPP
+              ? { hasWhatsApp: flagVal }
+              : channel === ChannelType.TELEGRAM
+                ? { hasTelegram: flagVal }
+                : { hasMax: flagVal };
+          await prisma.contact
+            .update({ where: { id: cId }, data: { ...flagData, checkedAt: new Date() } })
+            .catch(() => {});
+          if (cPhone) {
+            await redis
+              .set(
+                `check:${channel}:${cPhone}`,
+                JSON.stringify({ exists: flagVal }),
+                'EX',
+                flagVal ? 60 * 60 * 24 * 14 : 60 * 60 * 24
+              )
+              .catch(() => {});
+          }
+        }
+      }
+
+      // Automatic cascade fallback for campaigns (deletes empty failed chat & tries next channel)
+      if (!ok && recipientId && nextStatus === MessageStatus.FAILED) {
+        const { fallbackCampaignRecipient } = await import('./campaign-queue');
+        const fellBack = await fallbackCampaignRecipient({
+          workspaceId,
+          recipientId,
+          failedMessageId: messageId,
+          failedAccountId: accountId,
+          failedChannel: channel,
+        });
+        if (fellBack) {
+          break;
+        }
+      }
+
+      if (messageId) {
         const updatedMsg = await prisma.message.update({
           where: { id: messageId },
           data: {
