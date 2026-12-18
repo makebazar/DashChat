@@ -6,6 +6,35 @@ import { getUploadFilePath } from './uploads';
 import { emitToWorkspace, sendWorkerCommand } from './worker-bridge';
 import { notifyManagerTelegramEscalation } from './tg-manager-bot';
 import { extractFirstName } from './phone';
+import { redis } from './redis';
+
+const SHORT_ACK_RE =
+  /^[\s.,!?:;-]*(?:ок|окей|ok|okay|лады|ладно|хорошо|хор|понял|поняла|понятно|ясно|жду|жд[её]м|принял|приняла|ага|угу|давай|супер|отлично|класс|круто|спс|спасибо|благодарю|до\s+встречи|до\s+вечера|увидимся|👍+|👌+|🤝+|🙏+|🔥+|\+)[\s.,!?:;)-]*$/i;
+
+export function isShortAckMessage(text?: string | null): boolean {
+  const body = (text || '').trim();
+  if (!body || body.length > 32) return false;
+  return SHORT_ACK_RE.test(body);
+}
+
+async function setAiTypingState(
+  workspaceId: string,
+  conversationId: string,
+  typing: boolean,
+  ttlSec = 25
+) {
+  try {
+    const key = `ai:typing:${conversationId}`;
+    if (typing) {
+      await redis.set(key, '1', 'EX', Math.max(5, Math.min(60, Math.ceil(ttlSec))));
+    } else {
+      await redis.del(key);
+    }
+  } catch {
+    // ignore redis error
+  }
+  emitToWorkspace(workspaceId, 'ai:typing', { conversationId, typing });
+}
 
 const SYSTEM_CONTACT_NAME_RE =
   /^(безопасность|поддержка|служба поддержки|уведомления|сервис|администрация|max|telegram|whatsapp|system|security|support)$/i;
@@ -157,7 +186,7 @@ export function buildSystemPrompt(
     notes?: string | null;
     aiMemory?: string[];
   },
-  options?: { allowEscalation?: boolean }
+  options?: { allowEscalation?: boolean; pendingEscalations?: string[] }
 ): string {
   const parts: string[] = [];
 
@@ -173,7 +202,7 @@ export function buildSystemPrompt(
   parts.push(LENGTH_INSTRUCTIONS[settings.replyLength] || LENGTH_INSTRUCTIONS.short);
   parts.push(
     settings.useEmoji
-      ? 'Уместно и аккуратно используй 1–2 эмодзи, если это подходит по контексту.'
+      ? 'Используй эмодзи редко и уместно (максимум 1 на сообщение, не ставь смайлик в конце каждой фразы).'
       : 'Не используй эмодзи в ответах.'
   );
 
@@ -182,9 +211,13 @@ export function buildSystemPrompt(
   }
 
   parts.push(
-    `\nГРАНИЦЫ РОЛИ (СТРОГО):` +
+    `\nКАК ОБЩАТЬСЯ КАК ЖИВОЙ ЧЕЛОВЕК (ОЧЕНЬ ВАЖНО):` +
+      `\n- Пиши просто, естественно и коротко — как реальный администратор клуба в мессенджере. Без канцеляризмов («бронь подтверждена: ...», «к сожалению, назвать не смогу», «буду рад помочь»).` +
+      `\n- Никогда не повторяй свою же фразу из прошлого сообщения (например, два раза подряд «Секунду, уточню у админа»).` +
+      `\n- КОГДА ЛУЧШЕ ПРОМОЛЧАТЬ: если гость просто написал короткую реакцию/подтверждение («ок», «окей», «лады», «хорошо», «понял», «жду», «спс», «спасибо», «до вечера», «👍») после того, как ты уже пообещал(а) уточнить у админа ИЛИ уже закрыл(а) вопрос/бронь — верни строго один тег [NO_REPLY] без какого-либо другого текста! Живой человек не отвечает новым абзацем на каждое «ок».` +
+      `\n\nГРАНИЦЫ РОЛИ (СТРОГО):` +
       `\n- Ты общаешься ТОЛЬКО по вопросам клуба (тарифы, зоны, железо, свободные ПК, бронь, адрес, игры, акции, режим работы).` +
-      `\n- НЕ отвечай на посторонние темы (маршруты в другие города, математика/число Пи, домашние задания, политика, погода и т.д.) — вежливо скажи, что помогаешь только по вопросам клуба, и предложи помочь с бронью или тарифами.` +
+      `\n- НЕ отвечай на посторонние темы (маршруты в другие города, математика/число Пи, домашние задания, политика, погода и т.д.) — вежливо скажи, что помогаешь только по вопросам клуба.` +
       `\n- НИКОГДА не используй слово «мастер» — в клубе работают «администраторы / админы в зале».`
   );
 
@@ -196,6 +229,14 @@ export function buildSystemPrompt(
 
   if (settings.forbiddenTopics?.trim()) {
     parts.push(`\nЗапрещённые темы и ограничения (никогда не нарушай):\n${settings.forbiddenTopics.trim()}`);
+  }
+
+  if (options?.pendingEscalations && options.pendingEscalations.length > 0) {
+    parts.push(
+      `\nАКТИВНЫЕ УТОЧНЕНИЯ (ты УЖЕ спросил(а) об этом у админа в зале и ждёшь его ответ):` +
+        `\n- ${options.pendingEscalations.join('\n- ')}` +
+        `\nНЕ создавай повторный [ESCALATE] по этим темам и НЕ повторяй «Секунду, уточню у админа...»! Если гость просто написал «ок / лады / жду / хорошо» — верни строго [NO_REPLY].`
+    );
   }
 
   if (options?.allowEscalation && settings.escalationEnabled) {
@@ -391,8 +432,16 @@ export async function generateConversationReply(
   });
   recentMessages.reverse();
 
+  const pendingEscs = await prisma.aiEscalation.findMany({
+    where: { conversationId: conversation.id, status: 'PENDING' },
+    orderBy: { createdAt: 'desc' },
+    take: 5,
+    select: { questionForManager: true },
+  });
+
   let systemContent = buildSystemPrompt(settings, conversation.contact, {
     allowEscalation: options?.allowEscalation,
+    pendingEscalations: pendingEscs.map((e) => e.questionForManager),
   });
 
   if (options?.managerNote) {
@@ -547,48 +596,54 @@ async function sendAiBubblesWithTyping(
   options?: { checkAiEnabled?: boolean }
 ) {
   const bubbles = splitIntoBubbles(fullText, splitEnabled);
-  for (let i = 0; i < bubbles.length; i++) {
-    const chunk = bubbles[i];
-    const conv = await prisma.conversation.findFirst({
-      where: { id: conversationId, workspaceId },
-      include: { contact: true, account: true },
-    });
-    if (!conv) return;
-    if (options?.checkAiEnabled && conv.aiEnabled === false) return;
+  try {
+    for (let i = 0; i < bubbles.length; i++) {
+      const chunk = bubbles[i];
+      const conv = await prisma.conversation.findFirst({
+        where: { id: conversationId, workspaceId },
+        include: { contact: true, account: true },
+      });
+      if (!conv) return;
+      if (options?.checkAiEnabled && conv.aiEnabled === false) return;
 
-    // Realistic human typing duration (~4.8..6.8 chars/sec + reading pause, clamped 2..25 sec)
-    const charsPerSec = 4.8 + Math.random() * 2.0;
-    const basePause = 1.2 + Math.random() * 1.1;
-    const typingSec = Math.round(Math.max(2, Math.min(25, chunk.length / charsPerSec + basePause)));
+      // Realistic human typing duration (~4.8..6.8 chars/sec + reading pause, clamped 2..25 sec)
+      const charsPerSec = 4.8 + Math.random() * 2.0;
+      const basePause = 1.2 + Math.random() * 1.1;
+      const typingSec = Math.round(Math.max(2, Math.min(25, chunk.length / charsPerSec + basePause)));
 
-    await sendWorkerCommand(conv.channel, {
-      type: 'chat.typing',
-      accountId: conv.accountId,
-      workspaceId,
-      payload: {
-        phone: conv.contact.phone,
-        waJid: conv.contact.waJid,
-        tgUserId: conv.contact.tgUserId,
-        maxUserId: conv.contact.maxUserId,
-        durationSec: typingSec,
-      },
-    });
+      await setAiTypingState(workspaceId, conversationId, true, typingSec + 5);
 
-    await new Promise((resolve) => setTimeout(resolve, typingSec * 1000));
+      await sendWorkerCommand(conv.channel, {
+        type: 'chat.typing',
+        accountId: conv.accountId,
+        workspaceId,
+        payload: {
+          phone: conv.contact.phone,
+          waJid: conv.contact.waJid,
+          tgUserId: conv.contact.tgUserId,
+          maxUserId: conv.contact.maxUserId,
+          durationSec: typingSec,
+        },
+      });
 
-    const stillActive = await prisma.conversation.findFirst({
-      where: { id: conversationId, workspaceId },
-      include: { contact: true, account: true },
-    });
-    if (!stillActive) return;
-    if (options?.checkAiEnabled && stillActive.aiEnabled === false) return;
+      await new Promise((resolve) => setTimeout(resolve, typingSec * 1000));
 
-    await sendAiMessage(workspaceId, stillActive, chunk);
+      const stillActive = await prisma.conversation.findFirst({
+        where: { id: conversationId, workspaceId },
+        include: { contact: true, account: true },
+      });
+      if (!stillActive) return;
+      if (options?.checkAiEnabled && stillActive.aiEnabled === false) return;
 
-    // Small natural pause between consecutive bubbles
-    if (i < bubbles.length - 1) {
-      await new Promise((resolve) => setTimeout(resolve, 900 + Math.floor(Math.random() * 700)));
+      await sendAiMessage(workspaceId, stillActive, chunk);
+
+      // Small natural pause between consecutive bubbles
+      if (i < bubbles.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 900 + Math.floor(Math.random() * 700)));
+      }
     }
+  } finally {
+    await setAiTypingState(workspaceId, conversationId, false);
   }
 }
 
@@ -701,6 +756,18 @@ async function processBufferedIncomingMessage(
     return;
   }
 
+  // If we already have an open escalation waiting for an admin and the guest just sent "ок / лады / жду",
+  // stay naturally silent like a human instead of repeating "Секунду, уточню..."
+  if (isShortAckMessage(combinedIncomingText)) {
+    const openEsc = await prisma.aiEscalation.findFirst({
+      where: { conversationId: conversation.id, status: 'PENDING' },
+      select: { id: true },
+    });
+    if (openEsc) {
+      return;
+    }
+  }
+
   // Initial "reading" pause before starting to type
   const minSec = Math.max(1, settings.replyDelayMinSec || 2);
   const maxSec = Math.max(minSec, settings.replyDelayMaxSec || 5);
@@ -716,45 +783,67 @@ async function processBufferedIncomingMessage(
   });
   if (!freshConv || freshConv.aiEnabled === false) return;
 
-  const rawReply = await generateConversationReply(workspaceId, conversationId, {
-    allowEscalation: settings.escalationEnabled,
-  });
-  if (!rawReply) return;
+  await setAiTypingState(workspaceId, conversationId, true, 15);
+  let rawReply = '';
+  try {
+    rawReply = await generateConversationReply(workspaceId, conversationId, {
+      allowEscalation: settings.escalationEnabled,
+    });
+  } catch (err) {
+    await setAiTypingState(workspaceId, conversationId, false);
+    throw err;
+  }
+  if (!rawReply || /^\s*\[NO_REPLY\]\s*$/i.test(rawReply) || rawReply.includes('[NO_REPLY]')) {
+    await setAiTypingState(workspaceId, conversationId, false);
+    return;
+  }
 
   const parsed = parseEscalation(rawReply, settings.escalationClientPhrase);
   const replyText = parsed.clientReply;
 
   if (parsed.isEscalation) {
-    const escalation = await prisma.aiEscalation.create({
-      data: {
-        workspaceId,
+    // Deduplicate: do not spam multiple pending escalations within 10 minutes
+    const recentEsc = await prisma.aiEscalation.findFirst({
+      where: {
         conversationId: freshConv.id,
-        clientMessage: combinedIncomingText,
-        questionForManager: parsed.questionForManager,
+        status: 'PENDING',
+        createdAt: { gte: new Date(Date.now() - 10 * 60_000) },
       },
-      include: {
-        conversation: {
-          include: {
-            contact: true,
-            account: { select: { id: true, label: true, channel: true } },
+      select: { id: true },
+    });
+
+    if (!recentEsc) {
+      const escalation = await prisma.aiEscalation.create({
+        data: {
+          workspaceId,
+          conversationId: freshConv.id,
+          clientMessage: combinedIncomingText,
+          questionForManager: parsed.questionForManager,
+        },
+        include: {
+          conversation: {
+            include: {
+              contact: true,
+              account: { select: { id: true, label: true, channel: true } },
+            },
           },
         },
-      },
-    });
-    emitToWorkspace(workspaceId, 'escalation:new', escalation);
+      });
+      emitToWorkspace(workspaceId, 'escalation:new', escalation);
 
-    // Notify manager in Telegram if configured
-    notifyManagerTelegramEscalation({
-      botToken: settings.tgNotifyBotToken,
-      chatId: settings.tgNotifyChatId,
-      escalationId: escalation.id,
-      contactName: freshConv.contact.name,
-      contactPhone: freshConv.contact.phone,
-      channel: freshConv.channel,
-      clientMessage: combinedIncomingText,
-      questionForManager: parsed.questionForManager,
-      aiMemory: freshConv.contact.aiMemory,
-    }).catch((err) => console.error('[ai] TG notify error:', err));
+      // Notify manager in Telegram if configured
+      notifyManagerTelegramEscalation({
+        botToken: settings.tgNotifyBotToken,
+        chatId: settings.tgNotifyChatId,
+        escalationId: escalation.id,
+        contactName: freshConv.contact.name,
+        contactPhone: freshConv.contact.phone,
+        channel: freshConv.channel,
+        clientMessage: combinedIncomingText,
+        questionForManager: parsed.questionForManager,
+        aiMemory: freshConv.contact.aiMemory,
+      }).catch((err) => console.error('[ai] TG notify error:', err));
+    }
   }
 
   await sendAiBubblesWithTyping(

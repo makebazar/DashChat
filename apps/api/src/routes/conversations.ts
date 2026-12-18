@@ -7,6 +7,7 @@ import { normalizePhone } from '../lib/phone';
 import { saveBase64Media } from '../lib/uploads';
 import { emitToWorkspace, sendWorkerCommand } from '../lib/worker-bridge';
 import { cancelPendingAiReply } from '../lib/ai';
+import { redis } from '../lib/redis';
 
 const sendMessageSchema = z.object({
   body: z.string().max(4000).optional().default(''),
@@ -63,7 +64,7 @@ export async function conversationRoutes(app: FastifyInstance) {
       };
     }
 
-    return prisma.conversation.findMany({
+    const list = await prisma.conversation.findMany({
       where,
       include: {
         contact: true,
@@ -73,6 +74,19 @@ export async function conversationRoutes(app: FastifyInstance) {
       orderBy: { lastMessageAt: 'desc' },
       take: 250,
     });
+
+    if (list.length === 0) return list;
+
+    try {
+      const keys = list.map((c) => `ai:typing:${c.id}`);
+      const vals = await redis.mget(...keys);
+      return list.map((c, idx) => ({
+        ...c,
+        aiTyping: Boolean(vals[idx]),
+      }));
+    } catch {
+      return list.map((c) => ({ ...c, aiTyping: false }));
+    }
   });
 
   app.post('/api/conversations/start', { preHandler: requireAuth }, async (request, reply) => {

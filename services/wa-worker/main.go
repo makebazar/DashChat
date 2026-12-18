@@ -222,7 +222,20 @@ func (m *Manager) connectSession(rootCtx context.Context, accountID, workspaceID
 			if body == "" && mediaB64 == "" {
 				return
 			}
-			senderNonAD := v.Info.Sender.ToNonAD().String()
+			resolvedJID := v.Info.Sender.ToNonAD()
+			if resolvedJID.Server == types.HiddenUserServer {
+				if v.Info.SenderAlt.Server == types.DefaultUserServer && v.Info.SenderAlt.User != "" {
+					resolvedJID = v.Info.SenderAlt.ToNonAD()
+				} else if v.Info.Chat.Server == types.DefaultUserServer && v.Info.Chat.User != "" {
+					resolvedJID = v.Info.Chat.ToNonAD()
+				} else if client.Store != nil && client.Store.LIDs != nil {
+					if pn, err := client.Store.LIDs.GetPNForLID(sessionCtx, resolvedJID); err == nil && pn.User != "" {
+						resolvedJID = pn.ToNonAD()
+					}
+				}
+			}
+
+			senderNonAD := resolvedJID.String()
 			m.mu.RLock()
 			if se, ok := m.sessions[accountID]; ok {
 				se.LastMu.Lock()
@@ -231,7 +244,11 @@ func (m *Manager) connectSession(rootCtx context.Context, accountID, workspaceID
 			}
 			m.mu.RUnlock()
 
-			senderPhone := "+" + v.Info.Sender.User
+			senderPhone := "+" + resolvedJID.User
+			if resolvedJID.Server == types.HiddenUserServer {
+				// Keep clear prefix if LID could not be mapped to a phone number yet
+				senderPhone = "wa:" + resolvedJID.User
+			}
 			payload := map[string]interface{}{
 				"phone":            senderPhone,
 				"senderName":       v.Info.PushName,

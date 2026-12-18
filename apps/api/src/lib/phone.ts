@@ -49,6 +49,35 @@ const NON_NAME_WORDS = new Set([
   'guest', 'client', 'user', 'admin', 'support', 'max', 'telegram', 'whatsapp', 'none', 'null',
 ]);
 
+const LATIN_TO_RU_FIRST_NAMES: Record<string, string> = {
+  ivan: 'Иван', vanya: 'Ваня', alex: 'Алексей', alexey: 'Алексей', aleksey: 'Алексей',
+  alexandr: 'Александр', alexander: 'Александр', sasha: 'Саша', andrey: 'Андрей', andrei: 'Андрей',
+  anton: 'Антон', artem: 'Артём', artyom: 'Артём', artur: 'Артур', bogdan: 'Богдан',
+  boris: 'Борис', vadim: 'Вадим', victor: 'Виктор', viktor: 'Виктор', vitaly: 'Виталий',
+  vitaliy: 'Виталий', vlad: 'Влад', vladislav: 'Владислав', vladimir: 'Владимир', vova: 'Вова',
+  gleb: 'Глеб', danil: 'Данил', daniil: 'Даниил', danila: 'Данила', danya: 'Даня',
+  denis: 'Денис', dima: 'Дима', dmitry: 'Дмитрий', dmitriy: 'Дмитрий', evgeny: 'Евгений',
+  evgeniy: 'Евгений', zhenya: 'Женя', egor: 'Егор', igor: 'Игорь', ilya: 'Илья',
+  kirill: 'Кирилл', kostya: 'Костя', konstantin: 'Константин', lev: 'Лев', maksim: 'Максим',
+  maxim: 'Максим', max: 'Макс', marat: 'Марат', mark: 'Марк', matvey: 'Матвей',
+  misha: 'Миша', mikhail: 'Михаил', nikita: 'Никита', nikolay: 'Николай', kolya: 'Коля',
+  oleg: 'Олег', pavel: 'Павел', pasha: 'Паша', petr: 'Пётр', petya: 'Петя',
+  roman: 'Роман', roma: 'Рома', ruslan: 'Руслан', rustam: 'Рустам', semen: 'Семён',
+  sergey: 'Сергей', sergei: 'Сергей', serega: 'Серёга', stas: 'Стас', stanislav: 'Станислав',
+  stepan: 'Степан', timur: 'Тимур', timofey: 'Тимофей', fedor: 'Фёдор', philipp: 'Филипп',
+  eduard: 'Эдуард', yury: 'Юрий', yuriy: 'Юрий', yura: 'Юра', yaroslav: 'Ярослав',
+  alina: 'Алина', alisa: 'Алиса', alena: 'Алёна', anastasia: 'Анастасия', nastya: 'Настя',
+  anna: 'Анна', anya: 'Аня', arina: 'Арина', valeria: 'Валерия', lera: 'Лера',
+  vera: 'Вера', veronika: 'Вероника', victoria: 'Виктория', vika: 'Вика', daria: 'Дарья',
+  dasha: 'Даша', diana: 'Диана', eva: 'Ева', ekaterina: 'Екатерина', katya: 'Катя',
+  elena: 'Елена', lena: 'Лена', liza: 'Лиза', irina: 'Ирина', ira: 'Ира',
+  karina: 'Карина', kristina: 'Кристина', ksenia: 'Ксения', ksyusha: 'Ксюша', marina: 'Марина',
+  maria: 'Мария', masha: 'Маша', milana: 'Милана', natasha: 'Наташа', natalya: 'Наталья',
+  olga: 'Ольга', olya: 'Оля', polina: 'Полина', svetlana: 'Светлана', sveta: 'Света',
+  sofia: 'София', sonya: 'Соня', tatiana: 'Татьяна', tanya: 'Таня', yulia: 'Юлия',
+  yulya: 'Юля', yana: 'Яна',
+};
+
 const PATRONYMIC_RE = /(ович|евич|ич|овна|евна|ична|инична|оглы|кызы)$/i;
 const SURNAME_SUFFIX_RE =
   /(ов|ев|ёв|ин|ын|ова|ева|ёва|ина|ына|ский|цкий|ская|цкая|енко|чук|юк|ук|ик|ян|дзе|швили|ович|евич)$/i;
@@ -64,8 +93,8 @@ function capitalize(w: string): string {
 
 /**
  * Extract a clean, human-friendly first name from CRM FIO ("Епифанов Андрей Юрьевич" -> "Андрей",
- * "Почкин Иван" -> "Иван") or messenger profile names. Returns null if the string looks like
- * a surname, phone, nickname, or system label rather than a real first name.
+ * "Почкин Иван" -> "Иван") or messenger profile names ("Ivan" -> "Иван").
+ * Returns null if the string looks like a surname, phone, nickname, or system label.
  */
 export function extractFirstName(raw?: string | null): string | null {
   if (!raw) return null;
@@ -87,7 +116,7 @@ export function extractFirstName(raw?: string | null): string | null {
   // Reject obvious system / placeholder labels
   if (words.every((w) => NON_NAME_WORDS.has(w.toLowerCase()))) return null;
 
-  // 1. If any token is explicitly in our Russian/CIS first names dictionary:
+  // 1. If any token is explicitly in our Russian/CIS first names dictionary (or Latin transliteration):
   //    For "Фамилия Имя Отчество" (3 words with patronymic), prefer token[1] first.
   if (words.length >= 3 && PATRONYMIC_RE.test(words[2])) {
     const candidate = words[1];
@@ -100,6 +129,9 @@ export function extractFirstName(raw?: string | null): string | null {
     const low = w.toLowerCase();
     if (COMMON_FIRST_NAMES.has(low)) {
       return capitalize(w);
+    }
+    if (LATIN_TO_RU_FIRST_NAMES[low]) {
+      return LATIN_TO_RU_FIRST_NAMES[low];
     }
   }
 
