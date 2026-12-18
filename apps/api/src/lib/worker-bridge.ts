@@ -58,6 +58,65 @@ export async function sendWorkerCommand(channel: ChannelType, command: WorkerCom
   await redisPub.publish(topic, JSON.stringify(command));
 }
 
+type SingleCheckResult = { exists: boolean; externalId?: string; username?: string };
+const pendingSingleChecks = new Map<string, Array<(res: SingleCheckResult) => void>>();
+
+/**
+ * Verifies if a single phone exists on the given messenger channel BEFORE creating a chat.
+ * 1) Checks Redis cache (14d positive / 24h negative).
+ * 2) If uncached, sends a single-phone `contacts.check` to the connected worker and awaits up to timeoutMs.
+ * Returns null if the check times out (caller may proceed gracefully).
+ */
+export async function checkSinglePhoneOnChannel(opts: {
+  workspaceId: string;
+  accountId: string;
+  channel: ChannelType;
+  phone: string;
+  timeoutMs?: number;
+}): Promise<SingleCheckResult | null> {
+  const { workspaceId, accountId, channel, phone, timeoutMs = 6500 } = opts;
+  const cacheKey = `check:${channel}:${phone}`;
+  try {
+    const cached = await redis.get(cacheKey);
+    if (cached) {
+      return JSON.parse(cached) as SingleCheckResult;
+    }
+  } catch {
+    // ignore cache error
+  }
+
+  const waiterKey = `${channel}:${phone}`;
+  return new Promise<SingleCheckResult | null>((resolve) => {
+    let settled = false;
+    const finish = (res: SingleCheckResult | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const list = pendingSingleChecks.get(waiterKey);
+      if (list) {
+        const next = list.filter((fn) => fn !== onResult);
+        if (next.length > 0) pendingSingleChecks.set(waiterKey, next);
+        else pendingSingleChecks.delete(waiterKey);
+      }
+      resolve(res);
+    };
+
+    const onResult = (res: SingleCheckResult) => finish(res);
+    const timer = setTimeout(() => finish(null), timeoutMs);
+
+    const existing = pendingSingleChecks.get(waiterKey) || [];
+    existing.push(onResult);
+    pendingSingleChecks.set(waiterKey, existing);
+
+    sendWorkerCommand(channel, {
+      type: 'contacts.check',
+      accountId,
+      workspaceId,
+      payload: { phones: [phone], batchSize: 1, cleanupContacts: false },
+    }).catch(() => finish(null));
+  });
+}
+
 export async function startWorkerBridge() {
   await redisSub.subscribe('worker:events');
 
@@ -150,6 +209,13 @@ async function handleWorkerEvent(evt: WorkerEvent) {
           'EX',
           ttlSec
         );
+
+        const waiters = pendingSingleChecks.get(`${channel}:${phone}`);
+        if (waiters && waiters.length > 0) {
+          for (const fn of [...waiters]) {
+            fn({ exists: item.exists, externalId: item.externalId, username: item.username });
+          }
+        }
 
         const updatedContact = await prisma.contact.updateMany({
           where: { workspaceId, phone },
@@ -464,6 +530,7 @@ async function handleWorkerEvent(evt: WorkerEvent) {
       }
 
       // Automatic cascade fallback for campaigns (deletes empty failed chat & tries next channel)
+      let campaignChatCleanedUp = false;
       if (!ok && recipientId && nextStatus === MessageStatus.FAILED) {
         const { fallbackCampaignRecipient } = await import('./campaign-queue');
         const fellBack = await fallbackCampaignRecipient({
@@ -476,9 +543,44 @@ async function handleWorkerEvent(evt: WorkerEvent) {
         if (fellBack) {
           break;
         }
+
+        // No fallback channels left: still delete the empty failed campaign chat so inbox stays clean
+        if (messageId) {
+          const failedMsg = await prisma.message.findUnique({
+            where: { id: messageId },
+            select: { id: true, conversationId: true },
+          });
+          if (failedMsg) {
+            await prisma.message.delete({ where: { id: failedMsg.id } }).catch(() => {});
+            const remaining = await prisma.message.findFirst({
+              where: { conversationId: failedMsg.conversationId },
+              orderBy: { createdAt: 'desc' },
+              select: { body: true, createdAt: true },
+            });
+            if (!remaining) {
+              await prisma.conversation
+                .delete({ where: { id: failedMsg.conversationId } })
+                .catch(() => {});
+              emitToWorkspace(workspaceId, 'conversation:deleted', {
+                conversationId: failedMsg.conversationId,
+              });
+            } else {
+              await prisma.conversation
+                .update({
+                  where: { id: failedMsg.conversationId },
+                  data: {
+                    lastMessage: remaining.body.slice(0, 200),
+                    lastMessageAt: remaining.createdAt,
+                  },
+                })
+                .catch(() => {});
+            }
+            campaignChatCleanedUp = true;
+          }
+        }
       }
 
-      if (messageId) {
+      if (messageId && !campaignChatCleanedUp) {
         const updatedMsg = await prisma.message.update({
           where: { id: messageId },
           data: {

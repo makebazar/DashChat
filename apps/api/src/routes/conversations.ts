@@ -5,7 +5,7 @@ import { prisma } from '../lib/prisma';
 import { requireAuth } from '../lib/auth';
 import { normalizePhone } from '../lib/phone';
 import { saveBase64Media } from '../lib/uploads';
-import { emitToWorkspace, sendWorkerCommand } from '../lib/worker-bridge';
+import { checkSinglePhoneOnChannel, emitToWorkspace, sendWorkerCommand } from '../lib/worker-bridge';
 import { cancelPendingAiReply } from '../lib/ai';
 import { redis } from '../lib/redis';
 
@@ -121,11 +121,69 @@ export async function conversationRoutes(app: FastifyInstance) {
       return reply.status(404).send({ error: 'Рабочий аккаунт не найден' });
     }
 
-    const contact = await prisma.contact.upsert({
+    let contact = await prisma.contact.upsert({
       where: { workspaceId_phone: { workspaceId, phone } },
       create: { workspaceId, phone, name: name?.trim() || null },
       update: { ...(name?.trim() ? { name: name.trim() } : {}) },
     });
+
+    // Pre-check that the guest actually exists on this channel BEFORE creating a dead conversation
+    const existingConv = await prisma.conversation.findUnique({
+      where: {
+        workspaceId_contactId_channel_accountId: {
+          workspaceId,
+          contactId: contact.id,
+          channel: account.channel,
+          accountId: account.id,
+        },
+      },
+      select: { id: true },
+    });
+
+    if (!existingConv) {
+      const knownFlag =
+        account.channel === ChannelType.WHATSAPP
+          ? contact.hasWhatsApp
+          : account.channel === ChannelType.TELEGRAM
+            ? contact.hasTelegram
+            : contact.hasMax;
+
+      const notFoundMsg =
+        account.channel === ChannelType.TELEGRAM
+          ? 'Номер не найден в Telegram или скрыт настройками приватности — попробуйте WhatsApp или MAX'
+          : account.channel === ChannelType.WHATSAPP
+            ? 'Гость не зарегистрирован в WhatsApp по этому номеру — попробуйте Telegram или MAX'
+            : 'Гость не зарегистрирован в MAX по этому номеру — попробуйте Telegram или WhatsApp';
+
+      if (knownFlag !== true) {
+        const checkRes = await checkSinglePhoneOnChannel({
+          workspaceId,
+          accountId: account.id,
+          channel: account.channel,
+          phone,
+          timeoutMs: 6500,
+        });
+        if (checkRes && checkRes.exists === false) {
+          return reply.status(400).send({ error: notFoundMsg });
+        }
+        if (checkRes && checkRes.exists === true && checkRes.externalId) {
+          contact = await prisma.contact.update({
+            where: { id: contact.id },
+            data: {
+              ...(account.channel === ChannelType.WHATSAPP
+                ? { hasWhatsApp: true, waJid: checkRes.externalId }
+                : account.channel === ChannelType.TELEGRAM
+                  ? {
+                      hasTelegram: true,
+                      tgUserId: checkRes.externalId,
+                      ...(checkRes.username ? { tgUsername: checkRes.username } : {}),
+                    }
+                  : { hasMax: true, maxUserId: checkRes.externalId }),
+            },
+          });
+        }
+      }
+    }
 
     const conversation = await prisma.conversation.upsert({
       where: {

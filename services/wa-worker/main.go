@@ -543,7 +543,41 @@ func (m *Manager) sendMessage(ctx context.Context, cmd WorkerCommand) {
 	}
 	if err != nil || targetJID.User == "" {
 		digits := strings.TrimPrefix(phone, "+")
-		targetJID = types.NewJID(digits, types.DefaultUserServer)
+		if digits == "" {
+			m.publish(ctx, WorkerEvent{
+				Type:        "message.ack",
+				AccountID:   cmd.AccountID,
+				WorkspaceID: cmd.WorkspaceID,
+				Payload: map[string]interface{}{
+					"messageId":   messageID,
+					"recipientId": recipientID,
+					"ok":          false,
+					"error":       "Некорректный номер телефона",
+				},
+			})
+			return
+		}
+		// Verify number is actually registered on WhatsApp before sending
+		checkResp, checkErr := entry.Client.IsOnWhatsApp(ctx, []string{"+" + digits})
+		if checkErr == nil && len(checkResp) > 0 {
+			if !checkResp[0].IsIn {
+				m.publish(ctx, WorkerEvent{
+					Type:        "message.ack",
+					AccountID:   cmd.AccountID,
+					WorkspaceID: cmd.WorkspaceID,
+					Payload: map[string]interface{}{
+						"messageId":   messageID,
+						"recipientId": recipientID,
+						"ok":          false,
+						"error":       "Номер не зарегистрирован в WhatsApp",
+					},
+				})
+				return
+			}
+			targetJID = checkResp[0].JID
+		} else {
+			targetJID = types.NewJID(digits, types.DefaultUserServer)
+		}
 	}
 
 	var waMsg *waE2E.Message
