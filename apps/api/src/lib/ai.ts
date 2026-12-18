@@ -439,6 +439,49 @@ export async function callLlm(
   }
 }
 
+const LIVE_BOOKING_INTENT_RE =
+  /брон|заброн|свобод|мест|пк|комп|vip|вип|буткемп|тв|tv|ps|плойк|консол|занят|сегодня|вечер|ночь|прид[уё]|приед|продл|отмен/i;
+
+async function fetchLiveDashAdminBookings(
+  workspaceId: string,
+  guestPhone?: string | null
+): Promise<string | null> {
+  const baseUrl = (process.env.DASHADMIN_API_URL || '').trim().replace(/\/+$/, '');
+  const secret = (process.env.DASHCHAT_INTEGRATION_SECRET || '').trim();
+  if (!baseUrl || !secret) return null;
+
+  const workspace = await prisma.workspace.findUnique({
+    where: { id: workspaceId },
+    select: { externalRef: true },
+  });
+  const m = workspace?.externalRef?.match(/^dashadmin:club:(\d+)$/);
+  if (!m) return null;
+  const clubId = m[1];
+
+  const qs = guestPhone ? `?phone=${encodeURIComponent(guestPhone)}` : '';
+  const url = `${baseUrl}/api/clubs/${clubId}/marketing/langame-bookings${qs}`;
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { 'X-Master-Secret': secret },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      configured?: boolean;
+      formattedContext?: string;
+    };
+    if (data?.ok && data?.configured && data?.formattedContext) {
+      return data.formattedContext;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function generateConversationReply(
   workspaceId: string,
   conversationId: string,
@@ -472,6 +515,26 @@ export async function generateConversationReply(
     allowEscalation: options?.allowEscalation,
     pendingEscalations: pendingEscs.map((e) => e.questionForManager),
   });
+
+  // On-demand live bookings lookup from DashAdmin -> LANGAME MCP when guest asks about bookings/seats
+  const lastIncomingTexts = recentMessages
+    .filter((m) => m.direction === MessageDirection.INCOMING && m.body)
+    .slice(-2)
+    .map((m) => m.body || '')
+    .join(' ');
+  if (lastIncomingTexts && LIVE_BOOKING_INTENT_RE.test(lastIncomingTexts)) {
+    const liveBookingsCtx = await fetchLiveDashAdminBookings(
+      workspaceId,
+      conversation.contact?.phone
+    );
+    if (liveBookingsCtx) {
+      systemContent +=
+        `\n\nЖИВЫЕ ДАННЫЕ ПО БРОНЯМ ИЗ LANGAME (запрошено прямо сейчас в момент вопроса гостя):\n` +
+        `${liveBookingsCtx}\n` +
+        `Используй эти актуальные данные, если гость спрашивает про свою бронь или занятость конкретных мест. ` +
+        `ВАЖНО: ты можешь только СМОТРЕТЬ брони — если гость просит СОЗДАТЬ, ПЕРЕНЕСТИ или ОТМЕНИТЬ бронь, обязательно передай админу через [ESCALATE].`;
+    }
+  }
 
   if (options?.managerNote) {
     systemContent += `\n\nВАЖНОЕ УТОЧНЕНИЕ ОТ АДМИНИСТРАТОРА КЛУБА В ЗАЛЕ (только что получил(а) эту информацию, теперь красиво и естественно вернись к гостю с этим ответом, НИКОГДА не пиши тег [ESCALATE] и НЕ называй админа «мастером»):\n${options.managerNote}\nСТРОГО: в этом сообщении ты НЕ отправляешь новый запрос админу — поэтому НЕ пиши «сейчас уточню другие машины/места». Если место занято, просто сообщи об этом и спроси гостя, какой другой вариант или время ему подобрать.`;
