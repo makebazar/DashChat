@@ -42,6 +42,7 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-omnireach}:${POSTGRES_PASSWORD:-omnireach_secret}@postgres:5432/${POSTGRES_DB:-omnireach}?schema=public
       REDIS_URL: redis://redis:6379
       JWT_SECRET: ${JWT_SECRET:-change-this-super-secret-jwt-key-in-production}
+      DASHCHAT_INTEGRATION_SECRET: ${DASHCHAT_INTEGRATION_SECRET:-}
       CORS_ORIGIN: ${CORS_ORIGIN:-*}
       UPLOADS_DIR: /data/uploads
     volumes:
