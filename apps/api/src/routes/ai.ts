@@ -295,6 +295,101 @@ export async function aiRoutes(app: FastifyInstance) {
     }
   });
 
+  app.post('/api/ai/parse-price', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const body =
+      (request.body as {
+        rawText?: string;
+        imageDataUrl?: string;
+        fileName?: string;
+      }) || {};
+
+    const rawText = (body.rawText || '').trim();
+    const imageDataUrl = (body.imageDataUrl || '').trim();
+
+    if (!rawText && !imageDataUrl) {
+      return reply.status(400).send({ error: 'Прикрепите фото прайса, файл или вставьте текст прайса' });
+    }
+
+    const settings = await getOrCreateAiSettings(workspaceId);
+    if (!settings.apiKey) {
+      return reply.status(400).send({ error: 'Сначала укажите и сохраните API-ключ LLM' });
+    }
+
+    const systemInstruction = [
+      'Ты — эксперт по структурированию прайс-листов компьютерных клубов.',
+      'Твоя задача: извлечь ВСЕ цены, зоны, тарифы, пакеты, разделение Будни/Выходные, время действия (Утро/День/Вечер/Ночь), цены для VIP/Буткемпа/PS5/консолей и важные условия из переданного прайса.',
+      'Правила:',
+      '1. НЕ придумывай ни одной цифры или тарифа, которых нет в исходнике.',
+      '2. Сгруппируй удобно по зонам (например: ### Стандарт, ### Буткемп, ### VIP, ### PS5 / Консоли).',
+      '3. Внутри каждой зоны чётко укажи: почасовая оплата, пакеты (3ч, 5ч, День, Ночь и т.д.), и раздельно Будни (Пн–Чт) / Выходные (Пт–Вс), если в прайсе есть такое разделение.',
+      '4. Сохрани все точные цены в рублях (₽) и временные интервалы (например: Ночь 22:00–08:00).',
+      '5. Верни ТОЛЬКО готовый чистый структурированный текст прайса для базы знаний AI-администратора, без лишних вступлений и комментариев.',
+    ].join('\n');
+
+    const userContent: ChatMessage['content'] = imageDataUrl
+      ? [
+          {
+            type: 'text',
+            text: rawText
+              ? `Распознай и структурируй этот прайс-лист компьютерного клуба.\nДополнительный текст:\n${rawText}`
+              : 'Распознай и структурируй весь этот прайс-лист компьютерного клуба максимально точно.',
+          },
+          {
+            type: 'image_url',
+            image_url: { url: imageDataUrl },
+          },
+        ]
+      : `Структурируй этот прайс-лист компьютерного клуба (${body.fileName || 'текст'}):\n\n${rawText.slice(0, 60000)}`;
+
+    const messages: ChatMessage[] = [
+      { role: 'system', content: systemInstruction },
+      { role: 'user', content: userContent },
+    ];
+
+    try {
+      const res = await callLlm(
+        {
+          baseUrl: settings.baseUrl,
+          apiKey: settings.apiKey,
+          model: settings.model,
+          temperature: 0.1,
+          maxTokens: 4096,
+        },
+        messages
+      );
+      return { ok: true, parsedPrice: res.content.trim(), model: res.model };
+    } catch (firstErr) {
+      // If image parsing failed because configured model doesn't support Vision (e.g. text-only DeepSeek),
+      // automatically retry with openai/gpt-4o-mini on the same aggregator API key.
+      if (imageDataUrl && !settings.model.includes('gpt-4o') && !settings.model.includes('gemini')) {
+        try {
+          const fallbackRes = await callLlm(
+            {
+              baseUrl: settings.baseUrl,
+              apiKey: settings.apiKey,
+              model: 'openai/gpt-4o-mini',
+              temperature: 0.1,
+              maxTokens: 4096,
+            },
+            messages
+          );
+          return { ok: true, parsedPrice: fallbackRes.content.trim(), model: fallbackRes.model };
+        } catch (fallbackErr) {
+          return reply.status(400).send({
+            error:
+              fallbackErr instanceof Error
+                ? fallbackErr.message
+                : 'Не удалось распознать прайс с изображения',
+          });
+        }
+      }
+      return reply.status(400).send({
+        error: firstErr instanceof Error ? firstErr.message : 'Не удалось распознать прайс',
+      });
+    }
+  });
+
   app.get('/api/ai/escalations/pending-count', { preHandler: requireAuth }, async (request) => {
     const { workspaceId } = request.auth!;
     const count = await prisma.aiEscalation.count({
