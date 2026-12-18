@@ -516,6 +516,23 @@ export async function generateConversationReply(
     });
   }
 
+  // Enforce configured input context budget (up to 1M tokens) by trimming oldest turns first
+  const maxInputTokens = Math.max(1000, Math.min(1_000_000, settings.maxInputTokens || 128000));
+  const estimateMsgTokens = (msg: ChatMessage): number => {
+    if (typeof msg.content === 'string') return Math.ceil(msg.content.length / 3.5) + 4;
+    let total = 4;
+    for (const part of msg.content) {
+      if (part.type === 'text') total += Math.ceil(part.text.length / 3.5);
+      else total += 1000;
+    }
+    return total;
+  };
+  let totalInputTokens = llmMessages.reduce((acc, m) => acc + estimateMsgTokens(m), 0);
+  while (totalInputTokens > maxInputTokens && llmMessages.length > 2) {
+    const removed = llmMessages.splice(1, 1)[0];
+    totalInputTokens -= estimateMsgTokens(removed);
+  }
+
   const { content } = await callLlm(settings, llmMessages);
   return content;
 }

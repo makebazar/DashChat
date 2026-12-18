@@ -19,6 +19,7 @@ const updateAiSettingsSchema = z.object({
   apiKey: z.string().nullable().optional(),
   model: z.string().max(128).optional(),
   temperature: z.coerce.number().optional(),
+  maxInputTokens: z.coerce.number().optional(),
   maxTokens: z.coerce.number().optional(),
   assistantName: z.string().max(64).optional(),
   assistantRole: z.string().max(128).optional(),
@@ -144,7 +145,12 @@ export async function aiRoutes(app: FastifyInstance) {
         ...(nextApiKey !== undefined ? { apiKey: nextApiKey } : {}),
         ...(data.model !== undefined && data.model.trim() ? { model: data.model.trim() } : {}),
         ...(data.temperature !== undefined ? { temperature: clamp(data.temperature, 0, 2) } : {}),
-        ...(data.maxTokens !== undefined ? { maxTokens: Math.round(clamp(data.maxTokens, 50, 131072)) } : {}),
+        ...(data.maxInputTokens !== undefined
+          ? { maxInputTokens: Math.round(clamp(data.maxInputTokens, 1000, 1_000_000)) }
+          : {}),
+        ...(data.maxTokens !== undefined
+          ? { maxTokens: Math.round(clamp(data.maxTokens, 50, 1_000_000)) }
+          : {}),
         ...(data.assistantName !== undefined && data.assistantName.trim()
           ? { assistantName: data.assistantName.trim() }
           : {}),

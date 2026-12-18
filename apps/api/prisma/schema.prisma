@@ -91,6 +91,7 @@ model AiSettings {
   apiKey                 String?
   model                  String        @default("openai/gpt-4o-mini")
   temperature            Float         @default(0.7)
+  maxInputTokens         Int           @default(128000)
   maxTokens              Int           @default(500)
   assistantName          String        @default("Анна")
   assistantRole          String        @default("Администратор клуба")
