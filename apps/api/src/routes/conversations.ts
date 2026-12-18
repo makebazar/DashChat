@@ -16,7 +16,8 @@ const sendMessageSchema = z.object({
 });
 
 const startConversationSchema = z.object({
-  accountId: z.string().min(1),
+  accountId: z.string().min(1).optional(),
+  channel: z.nativeEnum(ChannelType).optional(),
   phone: z.string().min(3),
   name: z.string().optional(),
   body: z.string().max(4000).optional(),
@@ -78,15 +79,33 @@ export async function conversationRoutes(app: FastifyInstance) {
     const { workspaceId } = request.auth!;
     const parsed = startConversationSchema.safeParse(request.body);
     if (!parsed.success) {
-      return reply.status(400).send({ error: 'Выберите аккаунт и введите корректный номер' });
+      return reply.status(400).send({ error: 'Выберите аккаунт или канал и введите корректный номер' });
     }
-    const { accountId, phone: rawPhone, name, body } = parsed.data;
-    const phone = normalizePhone(rawPhone) || rawPhone.trim();
+    const { accountId, channel, phone: rawPhone, name, body } = parsed.data;
+    const phone = normalizePhone(rawPhone);
+    if (!phone) {
+      return reply.status(400).send({ error: 'Некорректный формат номера телефона (укажите 10–15 цифр)' });
+    }
 
-    const account = await prisma.channelAccount.findFirst({
-      where: { id: accountId, workspaceId },
-    });
-    if (!account) return reply.status(404).send({ error: 'Рабочий аккаунт не найден' });
+    let account = accountId
+      ? await prisma.channelAccount.findFirst({ where: { id: accountId, workspaceId } })
+      : null;
+
+    if (!account && channel) {
+      account = await prisma.channelAccount.findFirst({
+        where: { workspaceId, channel, status: AccountStatus.CONNECTED },
+        orderBy: { sentToday: 'asc' },
+      });
+      if (!account) {
+        return reply.status(400).send({
+          error: `Нет подключённого аккаунта ${channel}. Подключите его в «Маркетинг → Настройки».`,
+        });
+      }
+    }
+
+    if (!account) {
+      return reply.status(404).send({ error: 'Рабочий аккаунт не найден' });
+    }
 
     const contact = await prisma.contact.upsert({
       where: { workspaceId_phone: { workspaceId, phone } },

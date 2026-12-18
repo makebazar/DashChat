@@ -23,6 +23,7 @@ const updateAiSettingsSchema = z.object({
   assistantName: z.string().max(64).optional(),
   assistantRole: z.string().max(128).optional(),
   companyName: z.string().max(128).optional(),
+  timezone: z.string().max(64).optional(),
   tone: z.string().max(32).optional(),
   replyLength: z.string().max(32).optional(),
   useEmoji: z.boolean().optional(),

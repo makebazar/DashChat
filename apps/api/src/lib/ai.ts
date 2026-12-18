@@ -5,6 +5,87 @@ import { prisma } from './prisma';
 import { getUploadFilePath } from './uploads';
 import { emitToWorkspace, sendWorkerCommand } from './worker-bridge';
 import { notifyManagerTelegramEscalation } from './tg-manager-bot';
+import { extractFirstName } from './phone';
+
+const SYSTEM_CONTACT_NAME_RE =
+  /^(безопасность|поддержка|служба поддержки|уведомления|сервис|администрация|max|telegram|whatsapp|system|security|support)$/i;
+
+const SYSTEM_MESSAGE_PATTERNS: RegExp[] = [
+  /ваш профиль временно ограничен/i,
+  /обнаружили вход в профиль/i,
+  /новый вход[\s\S]{0,120}устройств/i,
+  /пройдите восстановление профиля/i,
+  /передаю ваш вопрос живому специалисту/i,
+  /код подтверждения/i,
+];
+
+const HOSTILE_OR_OPTOUT_PATTERNS: RegExp[] = [
+  /(?:не\s+пиши(?:те)?|отпиши(?:те)?|удали(?:те)?\s+(?:мой\s+)?номер|больше\s+не\s+(?:пиши|беспокой)|в\s+чс|отстань)/i,
+  /^\s*(?:хуй\s*вам|пош[её]л\s+на\s*хуй|иди\s+на\s*хуй|нахуй|отъебись|заебали?)\s*[!.]*\s*$/i,
+];
+
+export function isSystemOrServiceMessage(
+  contact?: { name?: string | null; phone?: string | null } | null,
+  text?: string | null
+): boolean {
+  const name = (contact?.name || '').trim();
+  const phone = (contact?.phone || '').trim();
+  if (name && SYSTEM_CONTACT_NAME_RE.test(name)) return true;
+  // MAX service accounts often have short numeric IDs (< 1_000_000) without phone numbers
+  const maxIdMatch = phone.match(/^max:(\d+)$/i);
+  if (maxIdMatch && Number(maxIdMatch[1]) > 0 && Number(maxIdMatch[1]) < 1_000_000) {
+    return true;
+  }
+  const body = (text || '').trim();
+  if (body && SYSTEM_MESSAGE_PATTERNS.some((re) => re.test(body))) return true;
+  return false;
+}
+
+export function isHostileOrOptOutMessage(text?: string | null): boolean {
+  const body = (text || '').trim();
+  if (!body) return false;
+  return HOSTILE_OR_OPTOUT_PATTERNS.some((re) => re.test(body));
+}
+
+function formatClubDateTimeContext(rawTimezone?: string | null): string {
+  const tz = (rawTimezone || 'Europe/Moscow').trim() || 'Europe/Moscow';
+  const now = new Date();
+  let safeTz = tz;
+  try {
+    new Intl.DateTimeFormat('ru-RU', { timeZone: safeTz }).format(now);
+  } catch {
+    safeTz = 'Europe/Moscow';
+  }
+
+  const fmt = new Intl.DateTimeFormat('ru-RU', {
+    timeZone: safeTz,
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+
+  const parts = fmt.formatToParts(now);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
+  const weekday = get('weekday').toLowerCase();
+  const hour = Number(get('hour') || '0');
+  const minute = get('minute') || '00';
+  const dateStr = `${weekday}, ${get('day')} ${get('month')} ${get('year')}, ${String(hour).padStart(2, '0')}:${minute}`;
+
+  const isWeekend = weekday.includes('пятниц') || weekday.includes('суббот') || weekday.includes('воскресен');
+  const isNight = hour >= 22 || hour < 8;
+  const dayTypeLabel = isWeekend ? 'ВЫХОДНОЙ тариф (Пт–Вс)' : 'БУДНИЙ тариф (Пн–Чт)';
+  const periodLabel = isNight ? 'НОЧНОЕ время (22:00–08:00)' : 'ДНЕВНОЕ время';
+
+  return (
+    `ТЕКУЩАЯ ДАТА И ВРЕМЯ В КЛУБЕ (${safeTz}): ${dateStr}.\n` +
+    `Сейчас действует: ${dayTypeLabel}, ${periodLabel}. ` +
+    `Опирайся на эту дату и время, когда клиент спрашивает цены «сейчас», «сегодня», «завтра» или «ночью».`
+  );
+}
 
 export type ChatContentPart =
   | { type: 'text'; text: string }
@@ -47,7 +128,7 @@ async function loadImageAsDataUrl(mediaUrl?: string | null): Promise<string | nu
 }
 
 const TONE_INSTRUCTIONS: Record<string, string> = {
-  friendly: 'Общайся дружелюбно, тепло и естественно, как живой заботливый менеджер.',
+  friendly: 'Общайся дружелюбно, тепло и естественно, как живой заботливый администратор клуба.',
   formal: 'Общайся в деловом, вежливом и уважительном стиле (на «Вы»).',
   expert: 'Общайся уверенно и экспертно, опираясь на факты и конкретику.',
   concise: 'Отвечай максимально коротко, чётко и без лишней воды.',
@@ -81,10 +162,12 @@ export function buildSystemPrompt(
   const parts: string[] = [];
 
   parts.push(
-    `Твоё имя: ${settings.assistantName || 'Ассистент'}.` +
+    `Твоё имя: ${settings.assistantName || 'Администратор'}.` +
       (settings.assistantRole ? ` Твоя роль: ${settings.assistantRole}.` : '') +
-      (settings.companyName ? ` Компания: ${settings.companyName}.` : '')
+      (settings.companyName ? ` Клуб / Компания: ${settings.companyName}.` : '')
   );
+
+  parts.push(formatClubDateTimeContext((settings as AiSettings & { timezone?: string }).timezone));
 
   parts.push(TONE_INSTRUCTIONS[settings.tone] || TONE_INSTRUCTIONS.friendly);
   parts.push(LENGTH_INSTRUCTIONS[settings.replyLength] || LENGTH_INSTRUCTIONS.short);
@@ -98,9 +181,16 @@ export function buildSystemPrompt(
     parts.push(`\nОсновные инструкции:\n${settings.systemPrompt.trim()}`);
   }
 
+  parts.push(
+    `\nГРАНИЦЫ РОЛИ (СТРОГО):` +
+      `\n- Ты общаешься ТОЛЬКО по вопросам клуба (тарифы, зоны, железо, свободные ПК, бронь, адрес, игры, акции, режим работы).` +
+      `\n- НЕ отвечай на посторонние темы (маршруты в другие города, математика/число Пи, домашние задания, политика, погода и т.д.) — вежливо скажи, что помогаешь только по вопросам клуба, и предложи помочь с бронью или тарифами.` +
+      `\n- НИКОГДА не используй слово «мастер» — в клубе работают «администраторы / админы в зале».`
+  );
+
   if (settings.knowledgeBase?.trim()) {
     parts.push(
-      `\nБаза знаний компании (опирайся строго на эти факты, не выдумывай цены и условия):\n${settings.knowledgeBase.trim()}`
+      `\nБаза знаний клуба (опирайся строго на эти факты, не выдумывай цены и условия):\n${settings.knowledgeBase.trim()}`
     );
   }
 
@@ -110,12 +200,12 @@ export function buildSystemPrompt(
 
   if (options?.allowEscalation && settings.escalationEnabled) {
     parts.push(
-      `\nПРАВИЛО УТОЧНЕНИЯ У МЕНЕДЖЕРА (ОЧЕНЬ ВАЖНО):` +
-        `\nЕсли клиент задаёт вопрос, требующий уточнения у живого сотрудника/мастера (${settings.escalationTopics || 'свободное время записи, индивидуальная скидка, нестандартный запрос'}) или этой информации НЕТ в базе знаний — НЕ выдумывай ответ и НЕ подтверждай запись вслепую!` +
+      `\nПРАВИЛО УТОЧНЕНИЯ У АДМИНИСТРАТОРА В ЗАЛЕ (ОЧЕНЬ ВАЖНО):` +
+        `\nЕсли клиент задаёт вопрос ПО КЛУБУ, требующий уточнения у живого администратора на смене (${settings.escalationTopics || 'свободные ПК, бронь на конкретное время, установка игры, забытые вещи'}) или нужного факта о клубе НЕТ в базе знаний — НЕ выдумывай ответ и НЕ подтверждай бронь вслепую!` +
         `\nВместо этого начни свой ответ строго с тега:` +
-        `\n[ESCALATE: <краткий конкретный вопрос менеджеру, что именно нужно уточнить с указанием деталей клиента>]` +
-        `\nА на следующей строке напиши вежливое сообщение клиенту (например: «${settings.escalationClientPhrase || 'Секунду, уточню информацию и сразу вернусь к вам!'}»).` +
-        `\nЕсли ответ есть в базе знаний и уточнение не нужно — НЕ используй тег [ESCALATE].`
+        `\n[ESCALATE: <краткий конкретный вопрос администратору на смене с деталями гостя>]` +
+        `\nА на следующей строке напиши вежливое сообщение гостю (например: «${settings.escalationClientPhrase || 'Секунду, уточню у админа в зале и сразу вернусь!'}»).` +
+        `\nВАЖНО: НИКОГДА не используй тег [ESCALATE] для оффтопа (не по теме клуба) и не отправляй [ESCALATE] повторно, если уже уточняешь этот вопрос.`
     );
   }
 
@@ -125,29 +215,36 @@ export function buildSystemPrompt(
       .map((ex, i) => `Пример ${i + 1}:\nКлиент: ${ex.user}\nОтвет: ${ex.assistant}`)
       .join('\n\n');
     parts.push(
-      `\nПримеры стиля ответов (ВАЖНО: это просто образцы тона и формулировок, а НЕ история текущего клиента! Никогда не упоминай машины, товары, имена или факты из этих примеров, если сам текущий клиент их не называл):\n${formatted}`
+      `\nПримеры стиля ответов (ВАЖНО: это просто образцы тона и формулировок, а НЕ история текущего клиента! Никогда не упоминай факты или имена из этих примеров):\n${formatted}`
     );
   }
 
   if (contact) {
+    const cleanFirstName = extractFirstName(contact.name);
+    const nameLine = cleanFirstName
+      ? `Имя гостя (обращайся по имени): ${cleanFirstName}`
+      : contact.name
+        ? `Имя гостя НЕ определено (в профиле указано «${contact.name}» — это может быть фамилия, ФИО или ник; НИКОГДА не обращайся к гостю по фамилии или нику! Обращайся нейтрально, а при бронировании можешь естественно уточнить, как к нему обращаться).`
+        : `Имя гостя неизвестно (обращайся нейтрально; при бронировании можешь вежливо уточнить имя).`;
+
     const info = [
-      contact.name ? `Имя клиента: ${contact.name}` : null,
+      nameLine,
       contact.phone ? `Телефон: ${contact.phone}` : null,
       contact.tags && contact.tags.length > 0 ? `Теги: ${contact.tags.join(', ')}` : null,
-      contact.notes ? `Заметки менеджера: ${contact.notes}` : null,
+      contact.notes ? `Заметки администратора: ${contact.notes}` : null,
     ].filter(Boolean);
     if (info.length > 0) {
-      parts.push(`\nДанные о текущем клиенте:\n${info.join('\n')}`);
+      parts.push(`\nДанные о текущем госте:\n${info.join('\n')}`);
     }
     if (contact.aiMemory && contact.aiMemory.length > 0) {
       parts.push(
-        `\nСохранённая память о текущем клиенте (используй эти факты в диалоге естественно):\n- ${contact.aiMemory.join('\n- ')}`
+        `\nСохранённая память о текущем госте (используй эти факты естественно; цены всегда бери из актуальной Базы знаний, а не из старой памяти):\n- ${contact.aiMemory.join('\n- ')}`
       );
     }
   }
 
   parts.push(
-    '\nОтвечай от первого лица как живой сотрудник в мессенджере. Не пиши «Как ИИ...» и не добавляй служебных префиксов. Отвечай строго по текущему диалогу с этим клиентом.'
+    '\nОтвечай от первого лица как живой администратор клуба в мессенджере. Не пиши «Как ИИ...» и не добавляй служебных префиксов. Отвечай строго по текущему диалогу с этим гостем.'
   );
 
   return parts.join('\n');
@@ -299,7 +396,7 @@ export async function generateConversationReply(
   });
 
   if (options?.managerNote) {
-    systemContent += `\n\nВАЖНОЕ УТОЧНЕНИЕ ОТ МЕНЕДЖЕРА/МАСТЕРА (только что получил(а) эту информацию, теперь красиво и естественно вернись к клиенту с этим ответом, НЕ используй тег [ESCALATE]):\n${options.managerNote}`;
+    systemContent += `\n\nВАЖНОЕ УТОЧНЕНИЕ ОТ АДМИНИСТРАТОРА КЛУБА В ЗАЛЕ (только что получил(а) эту информацию, теперь красиво и естественно вернись к гостю с этим ответом, НЕ используй тег [ESCALATE] и НЕ называй админа «мастером»):\n${options.managerNote}`;
   }
 
   if (options?.followUpPrompt) {
@@ -542,6 +639,36 @@ async function processBufferedIncomingMessage(
   const settings = await prisma.aiSettings.findUnique({ where: { workspaceId } });
   if (!settings || !settings.apiKey?.trim()) return;
 
+  const conversation = await prisma.conversation.findFirst({
+    where: { id: conversationId, workspaceId },
+    include: { contact: true, account: true },
+  });
+  if (!conversation) return;
+
+  // NEVER reply to MAX/TG/WA system or security accounts or other bots' autoresponders
+  if (isSystemOrServiceMessage(conversation.contact, combinedIncomingText)) {
+    if (conversation.aiEnabled !== false) {
+      await prisma.conversation.update({
+        where: { id: conversation.id },
+        data: { aiEnabled: false },
+      });
+    }
+    console.warn(
+      `[ai] Skipped system/service message in conv=${conversation.id} (contact=${conversation.contact.name || conversation.contact.phone})`
+    );
+    return;
+  }
+
+  // Stop AI & follow-ups immediately on explicit opt-out or hostile profanity
+  if (isHostileOrOptOutMessage(combinedIncomingText)) {
+    await prisma.conversation.update({
+      where: { id: conversation.id },
+      data: { aiEnabled: false },
+    });
+    console.warn(`[ai] Paused AI due to opt-out/hostile message in conv=${conversation.id}`);
+    return;
+  }
+
   // 1. Update client memory & auto-tags in background once per glued batch
   if (settings.memoryEnabled || settings.autoTagsEnabled) {
     extractClientMemory(workspaceId, conversationId).catch((err) =>
@@ -550,12 +677,6 @@ async function processBufferedIncomingMessage(
   }
 
   if (!settings.autoReplyEnabled) return;
-
-  const conversation = await prisma.conversation.findFirst({
-    where: { id: conversationId, workspaceId },
-    include: { contact: true, account: true },
-  });
-  if (!conversation) return;
 
   // Respect per-conversation toggle (false = paused by operator)
   if (conversation.aiEnabled === false) return;
@@ -743,7 +864,7 @@ export async function extractClientMemory(workspaceId: string, conversationId: s
       {
         role: 'system',
         content:
-          `Ты модуль структурированной CRM-карточки клиента. Заполняй и обновляй только сухие постоянные данные клиента в формате «Поле: Значение».\n` +
+          `Ты модуль структурированной CRM-карточки гостя компьютерного клуба. Заполняй и обновляй только сухие постоянные данные о САМОМ ГОСТЕ в формате «Поле: Значение».\n` +
           (settings.memoryEnabled
             ? `Что нужно сохранять: ${settings.memoryInstructions}\nТекущие поля карточки: ${JSON.stringify(existingMemory)}\n`
             : '') +
@@ -751,13 +872,14 @@ export async function extractClientMemory(workspaceId: string, conversationId: s
             ? `Доступные авто-теги стадии/интереса: ${JSON.stringify(allowedAutoTags)}\nТекущие теги клиента: ${JSON.stringify(existingTags)}\n`
             : '') +
           `Верни ТОЛЬКО валидный JSON без пояснений и markdown-обёрток:\n` +
-          `{"name": "Имя клиента или null", "facts": ["Авто: BMW X5 (2 класс)", "Услуга: Полировка", "Цена: 15 000 ₽", "Запись: 22 декабря"], "tags": ["тег1"]}\n` +
+          `{"name": "Имя гостя или null", "facts": ["Зона: Буткемп ПРО", "ПК: 22", "Игра: CS2", "Бронь: Пятница 20:00"], "tags": ["тег1"]}\n` +
           `СТРОГИЕ ПРАВИЛА:\n` +
-          `1. Каждый элемент в "facts" ОБЯЗАТЕЛЬНО пиши строго в формате "Короткий ключ: короткое значение" (например: "Авто: ...", "Услуга: ...", "Цена: ...", "Запись: ...", "Бонус: ...", "Бюджет: ...", "Город: ...").\n` +
-          `2. НИКОГДА не сохраняй временные действия, вопросы или пересказ диалога вроде «Клиент уточняет...», «Клиент спрашивает...», «Клиент прислал фото», «Перенесена и согласована...». Только сухие данные!\n` +
-          `3. Если значение поля изменилось (например, новая дата записи, другая услуга или цена) — ЗАМЕНИ старое значение в том же ключе, НЕ создавай дубли и синонимы (нельзя одновременно «Авто» и «Автомобиль»).\n` +
-          `4. Максимум 10 коротких полей. Убирай лишний мусор из старой памяти, если он не соответствует формату «Поле: Значение».\n` +
-          `5. В "tags" выбирай ТОЛЬКО теги из списка доступных авто-тегов (0–3 самых точных текущих тега).`,
+          `1. Каждый элемент в "facts" ОБЯЗАТЕЛЬНО пиши строго в формате "Короткий ключ: короткое значение" (например: "Зона: ...", "ПК: ...", "Игра: ...", "Бронь: ...", "Предпочтения: ...").\n` +
+          `2. НИКОГДА не сохраняй прайс, цены, тарифы или условия клуба (например «Цена: 125 ₽/ч» — это данные клуба, а не гостя! Удаляй такие старые поля из памяти).\n` +
+          `3. НИКОГДА не сохраняй временные действия, вопросы или пересказ диалога вроде «Клиент уточняет...», «Клиент спрашивает...».\n` +
+          `4. В "name" возвращай ТОЛЬКО настоящее личное имя (например «Андрей», «Дима»), если гость сам назвал его в диалоге; НЕ возвращай фамилию, никнейм или пустое значение.\n` +
+          `5. Максимум 10 коротких полей. Заменяй старое значение по тому же ключу без дублей.\n` +
+          `6. В "tags" выбирай ТОЛЬКО теги из списка доступных авто-тегов (0–3 самых точных текущих тега).`,
       },
       { role: 'user', content: dialogText },
     ]
@@ -782,6 +904,8 @@ export async function extractClientMemory(workspaceId: string, conversationId: s
       const colonIdx = clean.indexOf(':');
       const dedupeKey =
         colonIdx > 0 ? clean.slice(0, colonIdx).trim().toLowerCase() : clean.toLowerCase();
+      // Never persist club pricing into per-guest memory
+      if (/^(цена|прайс|тариф\s+цена|стоимость)/i.test(dedupeKey)) continue;
       byKey.set(dedupeKey, clean);
     }
     nextFacts = Array.from(byKey.values()).slice(0, 10);
@@ -803,14 +927,15 @@ export async function extractClientMemory(workspaceId: string, conversationId: s
   }
 
   const extractedName =
-    typeof parsed.name === 'string' && parsed.name.trim().length > 1 ? parsed.name.trim() : null;
+    typeof parsed.name === 'string' ? extractFirstName(parsed.name) : null;
+  const currentHasCleanName = Boolean(extractFirstName(conversation.contact.name));
 
   const updatedContact = await prisma.contact.update({
     where: { id: conversation.contact.id },
     data: {
       ...(settings.memoryEnabled ? { aiMemory: nextFacts } : {}),
       ...(allowedAutoTags.length > 0 ? { tags: nextTags } : {}),
-      ...(!conversation.contact.name && extractedName ? { name: extractedName } : {}),
+      ...(!currentHasCleanName && extractedName ? { name: extractedName } : {}),
     },
   });
 
@@ -907,6 +1032,10 @@ export function startAiFollowUpWorker() {
         });
 
         for (const conv of candidates) {
+          // Never send follow-ups to system/service accounts
+          if (isSystemOrServiceMessage(conv.contact, '')) {
+            continue;
+          }
           // Skip if client already replied after our last outgoing message
           if (conv.lastIncomingAt && conv.lastOutgoingAt && conv.lastIncomingAt >= conv.lastOutgoingAt) {
             continue;
