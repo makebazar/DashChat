@@ -295,6 +295,29 @@ class MaxManager:
                 payload,
             )
 
+        @client.on_message_read()
+        async def on_message_read(evt, _c: WebClient = client):
+            try:
+                cid = getattr(evt, "chat_id", None)
+                uid = getattr(evt, "user_id", None)
+                if uid is not None and (state.my_id is None or int(uid) != int(state.my_id)):
+                    await self.publish(
+                        "message.status",
+                        account_id,
+                        workspace_id,
+                        {"status": "READ", "senderExternalId": str(uid)},
+                    )
+                elif cid is not None and state.my_id is not None and int(cid) > 0:
+                    peer_id = int(cid) ^ int(state.my_id)
+                    await self.publish(
+                        "message.status",
+                        account_id,
+                        workspace_id,
+                        {"status": "READ", "senderExternalId": str(peer_id)},
+                    )
+            except Exception as exc:
+                print(f"[max-worker] on_message_read error: {exc}")
+
         async def runner():
             try:
                 await client.start()

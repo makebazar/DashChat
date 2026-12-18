@@ -283,6 +283,102 @@ export async function contactRoutes(app: FastifyInstance) {
     return updated;
   });
 
+  app.post('/api/contacts/merge-phone', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const body = (request.body as { fromPhone?: string; toPhone?: string }) || {};
+    const fromRaw = (body.fromPhone || '').trim();
+    const toPhone = normalizePhone(body.toPhone || '');
+    if (!fromRaw || !toPhone) {
+      return reply.status(400).send({ error: 'Укажите fromPhone и корректный toPhone' });
+    }
+
+    const fromNorm = normalizePhone(fromRaw) || fromRaw;
+    const src = await prisma.contact.findFirst({
+      where: { workspaceId, phone: { in: [fromRaw, fromNorm] } },
+      include: { conversations: true },
+    });
+    if (!src) return reply.status(404).send({ error: 'Исходный контакт не найден' });
+    if (src.phone === toPhone) return { ok: true, merged: false };
+
+    let dst = await prisma.contact.findUnique({
+      where: { workspaceId_phone: { workspaceId, phone: toPhone } },
+      include: { conversations: true },
+    });
+
+    if (!dst) {
+      // Simply rename contact phone in place
+      const updated = await prisma.contact.update({
+        where: { id: src.id },
+        data: { phone: toPhone },
+      });
+      emitToWorkspace(workspaceId, 'contact:updated', updated);
+      return { ok: true, merged: true, contactId: updated.id };
+    }
+
+    // Merge conversations from src into dst
+    for (const srcConv of src.conversations) {
+      const dstConv = dst.conversations.find(
+        (c) => c.channel === srcConv.channel && c.accountId === srcConv.accountId
+      );
+      if (dstConv) {
+        await prisma.message.updateMany({
+          where: { conversationId: srcConv.id },
+          data: { conversationId: dstConv.id },
+        });
+        await prisma.aiEscalation.updateMany({
+          where: { conversationId: srcConv.id },
+          data: { conversationId: dstConv.id },
+        });
+        const latestMsg = await prisma.message.findFirst({
+          where: { conversationId: dstConv.id },
+          orderBy: { createdAt: 'desc' },
+        });
+        await prisma.conversation.update({
+          where: { id: dstConv.id },
+          data: {
+            lastMessage: latestMsg?.body?.slice(0, 200) || dstConv.lastMessage,
+            lastMessageAt: latestMsg?.createdAt || dstConv.lastMessageAt,
+          },
+        });
+        await prisma.conversation.delete({ where: { id: srcConv.id } });
+      } else {
+        await prisma.conversation.update({
+          where: { id: srcConv.id },
+          data: { contactId: dst.id },
+        });
+      }
+    }
+
+    await prisma.campaignRecipient.updateMany({
+      where: { contactId: src.id },
+      data: { contactId: dst.id },
+    });
+
+    const mergedMemory = Array.from(new Set([...(dst.aiMemory || []), ...(src.aiMemory || [])])).slice(0, 15);
+    const mergedTags = Array.from(new Set([...(dst.tags || []), ...(src.tags || [])]));
+
+    dst = await prisma.contact.update({
+      where: { id: dst.id },
+      data: {
+        name: dst.name || src.name,
+        hasWhatsApp: dst.hasWhatsApp ?? src.hasWhatsApp,
+        hasTelegram: dst.hasTelegram ?? src.hasTelegram,
+        hasMax: dst.hasMax ?? src.hasMax,
+        waJid: dst.waJid || src.waJid,
+        tgUserId: dst.tgUserId || src.tgUserId,
+        maxUserId: dst.maxUserId || src.maxUserId,
+        aiMemory: mergedMemory,
+        tags: mergedTags,
+        notes: dst.notes || src.notes,
+      },
+      include: { conversations: true },
+    });
+
+    await prisma.contact.delete({ where: { id: src.id } });
+    emitToWorkspace(workspaceId, 'contact:updated', dst);
+    return { ok: true, merged: true, contactId: dst.id };
+  });
+
   app.delete('/api/contacts/:id', { preHandler: requireAuth }, async (request) => {
     const { workspaceId } = request.auth!;
     const { id } = request.params as { id: string };

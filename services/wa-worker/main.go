@@ -267,6 +267,33 @@ func (m *Manager) connectSession(rootCtx context.Context, accountID, workspaceID
 				WorkspaceID: workspaceID,
 				Payload:     payload,
 			})
+
+		case *events.Receipt:
+			if v.IsGroup || len(v.MessageIDs) == 0 {
+				return
+			}
+			var st string
+			switch v.Type {
+			case types.ReceiptTypeRead, types.ReceiptTypeReadSelf:
+				st = "READ"
+			case types.ReceiptTypeDelivered:
+				st = "DELIVERED"
+			default:
+				return
+			}
+			ids := make([]string, 0, len(v.MessageIDs))
+			for _, id := range v.MessageIDs {
+				ids = append(ids, string(id))
+			}
+			m.publish(rootCtx, WorkerEvent{
+				Type:        "message.status",
+				AccountID:   accountID,
+				WorkspaceID: workspaceID,
+				Payload: map[string]interface{}{
+					"status":      st,
+					"externalIds": ids,
+				},
+			})
 		}
 	})
 

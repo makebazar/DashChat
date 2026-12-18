@@ -150,6 +150,7 @@ export async function aiRoutes(app: FastifyInstance) {
           : {}),
         ...(data.assistantRole !== undefined ? { assistantRole: data.assistantRole.trim() } : {}),
         ...(data.companyName !== undefined ? { companyName: data.companyName.trim() } : {}),
+        ...(data.timezone !== undefined && data.timezone.trim() ? { timezone: data.timezone.trim() } : {}),
         ...(data.tone !== undefined ? { tone: data.tone } : {}),
         ...(data.replyLength !== undefined ? { replyLength: data.replyLength } : {}),
         ...(data.useEmoji !== undefined ? { useEmoji: data.useEmoji } : {}),
@@ -318,14 +319,18 @@ export async function aiRoutes(app: FastifyInstance) {
     }
 
     const systemInstruction = [
-      'Ты — эксперт по структурированию прайс-листов компьютерных клубов.',
-      'Твоя задача: извлечь ВСЕ цены, зоны, тарифы, пакеты, разделение Будни/Выходные, время действия (Утро/День/Вечер/Ночь), цены для VIP/Буткемпа/PS5/консолей и важные условия из переданного прайса.',
-      'Правила:',
-      '1. НЕ придумывай ни одной цифры или тарифа, которых нет в исходнике.',
-      '2. Сгруппируй удобно по зонам (например: ### Стандарт, ### Буткемп, ### VIP, ### PS5 / Консоли).',
-      '3. Внутри каждой зоны чётко укажи: почасовая оплата, пакеты (3ч, 5ч, День, Ночь и т.д.), и раздельно Будни (Пн–Чт) / Выходные (Пт–Вс), если в прайсе есть такое разделение.',
-      '4. Сохрани все точные цены в рублях (₽) и временные интервалы (например: Ночь 22:00–08:00).',
-      '5. Верни ТОЛЬКО готовый чистый структурированный текст прайса для базы знаний AI-администратора, без лишних вступлений и комментариев.',
+      'Ты — высокоточный парсер табличных прайс-листов компьютерных клубов (Colizeum, CyberX, True Gamers и аналоги).',
+      'Твоя задача: перенести в чистый структурированный текст ВСЕ зоны, тарифы, пакеты, цены и условия без единой ошибки и без сдвига колонок/строк.',
+      '',
+      'СТРОГИЕ ПРАВИЛА ЧТЕНИЯ ТАБЛИЦЫ:',
+      '1. Сначала внимательно сопоставь заголовки ВСЕХ колонок (зоны клуба и/или Будни vs Выходные) с названиями ВСЕХ строк (1 час, 3 часа, 5 часов, Утро, День, Вечер, Ночь, Сутки и т.д.). Проверяй каждую ячейку по пересечению строки и колонки — не допускай сдвига на соседнюю строку или колонку!',
+      '2. НИКОГДА не выдумывай цифры, тарифы или время действия, которых нет в исходнике. Если цифра на фото размыта/нечитаема — напиши «[неразборчиво]», не угадывай.',
+      '3. НЕ создавай дубликатов внутри одной секции (нельзя писать одновременно «ночь: 640 ₽» и «Ночь (22:00–08:00): 699 ₽» без пояснения). Если в прайсе два разных ночных или дневных тарифа — обязательно укажи их точное название и часы действия из исходника.',
+      '4. Сохрани ТОЧНЫЕ границы Будни / Выходные и время действия пакетов так, как написано в прайсе (например: «Пн–Чт» и «Пт–Вс», или «Пн–Пт до 17:00» и «Пт с 17:00 – Вс», «Ночь 22:00–08:00», «Утро 08:00–13:00»).',
+      '5. Сгруппируй по зонам: ### Название зоны → #### Будни (...) и #### Выходные (...). Внутри — маркированный список: `- Тариф (часы, если указаны): цена ₽`.',
+      '6. Если в прайсе есть сноски/условия (минимальная бронь, скидки, VIP-условия, приставки PS5/TV, доплаты) — вынеси их в отдельный блок `### Условия и примечания` в конце.',
+      '7. Перед выводом мысленно сверь каждую зону: совпадает ли количество тарифов с таблицей и нет ли перепутанных «День» / «Ночь».',
+      '8. Верни ТОЛЬКО готовый чистый прайс в Markdown для базы знаний AI-администратора, без вступлений и пояснений.',
     ].join('\n');
 
     const userContent: ChatMessage['content'] = imageDataUrl
@@ -333,62 +338,58 @@ export async function aiRoutes(app: FastifyInstance) {
           {
             type: 'text',
             text: rawText
-              ? `Распознай и структурируй этот прайс-лист компьютерного клуба.\nДополнительный текст:\n${rawText}`
-              : 'Распознай и структурируй весь этот прайс-лист компьютерного клуба максимально точно.',
+              ? `Максимально точно распознай таблицу прайс-листа компьютерного клуба с этого изображения (не сдвигай строки и колонки!).\nДополнительный текст:\n${rawText}`
+              : 'Максимально точно распознай всю таблицу прайс-листа компьютерного клуба с этого изображения. Проверь пересечение каждой строки и колонки, чтобы не перепутать Будни/Выходные и День/Ночь.',
           },
           {
             type: 'image_url',
-            image_url: { url: imageDataUrl },
+            image_url: { url: imageDataUrl, detail: 'high' },
           },
         ]
-      : `Структурируй этот прайс-лист компьютерного клуба (${body.fileName || 'текст'}):\n\n${rawText.slice(0, 60000)}`;
+      : `Максимально точно структурируй этот прайс-лист компьютерного клуба (${body.fileName || 'текст'}):\n\n${rawText.slice(0, 60000)}`;
 
     const messages: ChatMessage[] = [
       { role: 'system', content: systemInstruction },
       { role: 'user', content: userContent },
     ];
 
-    try {
-      const res = await callLlm(
-        {
-          baseUrl: settings.baseUrl,
-          apiKey: settings.apiKey,
-          model: settings.model,
-          temperature: 0.1,
-          maxTokens: 4096,
-        },
-        messages
-      );
-      return { ok: true, parsedPrice: res.content.trim(), model: res.model };
-    } catch (firstErr) {
-      // If image parsing failed because configured model doesn't support Vision (e.g. text-only DeepSeek),
-      // automatically retry with openai/gpt-4o-mini on the same aggregator API key.
-      if (imageDataUrl && !settings.model.includes('gpt-4o') && !settings.model.includes('gemini')) {
-        try {
-          const fallbackRes = await callLlm(
-            {
-              baseUrl: settings.baseUrl,
-              apiKey: settings.apiKey,
-              model: 'openai/gpt-4o-mini',
-              temperature: 0.1,
-              maxTokens: 4096,
-            },
-            messages
-          );
-          return { ok: true, parsedPrice: fallbackRes.content.trim(), model: fallbackRes.model };
-        } catch (fallbackErr) {
-          return reply.status(400).send({
-            error:
-              fallbackErr instanceof Error
-                ? fallbackErr.message
-                : 'Не удалось распознать прайс с изображения',
-          });
-        }
+    // For images, prefer a strong Vision model if the configured chat model is text-only (e.g. deepseek)
+    const isLikelyTextOnly =
+      imageDataUrl &&
+      /deepseek|qwen.*coder|llama-3\.1|mistral/i.test(settings.model) &&
+      !/vl|vision|gpt-4o|gemini|claude-3|claude-sonnet|claude-opus/i.test(settings.model);
+
+    const modelsToTry = isLikelyTextOnly
+      ? ['openai/gpt-4o', 'openai/gpt-4o-mini', settings.model]
+      : imageDataUrl
+        ? [settings.model, 'openai/gpt-4o', 'openai/gpt-4o-mini']
+        : [settings.model];
+
+    let lastErr: unknown = null;
+    for (const modelName of Array.from(new Set(modelsToTry))) {
+      try {
+        const res = await callLlm(
+          {
+            baseUrl: settings.baseUrl,
+            apiKey: settings.apiKey,
+            model: modelName,
+            temperature: 0.0,
+            maxTokens: 4096,
+          },
+          messages
+        );
+        return { ok: true, parsedPrice: res.content.trim(), model: res.model };
+      } catch (err) {
+        lastErr = err;
       }
-      return reply.status(400).send({
-        error: firstErr instanceof Error ? firstErr.message : 'Не удалось распознать прайс',
-      });
     }
+
+    return reply.status(400).send({
+      error:
+        lastErr instanceof Error
+          ? lastErr.message
+          : 'Не удалось распознать прайс',
+    });
   });
 
   app.get('/api/ai/escalations/pending-count', { preHandler: requireAuth }, async (request) => {

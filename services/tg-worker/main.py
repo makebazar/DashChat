@@ -82,6 +82,22 @@ class TelegramManager:
         )
 
     def _attach_incoming_handler(self, state: SessionState):
+        @state.client.on(events.MessageRead(outbox=True))
+        async def on_message_read(event):
+            try:
+                if not event.is_private:
+                    return
+                chat_id = getattr(event, "chat_id", None)
+                if chat_id:
+                    await self.publish(
+                        "message.status",
+                        state.account_id,
+                        state.workspace_id,
+                        {"status": "READ", "senderExternalId": str(chat_id)},
+                    )
+            except Exception as exc:
+                print(f"[tg-worker] on_message_read error: {exc}")
+
         @state.client.on(events.NewMessage(incoming=True))
         async def on_new_message(event):
             if not event.is_private:

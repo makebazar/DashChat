@@ -31,7 +31,8 @@ export interface WorkerEvent {
     | 'message.ack'
     | 'profile.data'
     | 'profile.updated'
-    | 'chats.synced';
+    | 'chats.synced'
+    | 'message.status';
   channel: ChannelType;
   accountId: string;
   workspaceId: string;
@@ -468,6 +469,76 @@ async function handleWorkerEvent(evt: WorkerEvent) {
         ok: Boolean(payload.ok),
         error: payload.error ? String(payload.error) : null,
       });
+      break;
+    }
+
+    case 'message.status': {
+      const nextStatusRaw = String(payload.status || '').toUpperCase();
+      if (nextStatusRaw !== 'DELIVERED' && nextStatusRaw !== 'READ') return;
+      const nextStatus = nextStatusRaw === 'READ' ? MessageStatus.READ : MessageStatus.DELIVERED;
+      const externalIds = Array.isArray(payload.externalIds)
+        ? payload.externalIds.map((x) => String(x)).filter(Boolean)
+        : [];
+      const senderExternalId = payload.senderExternalId ? String(payload.senderExternalId) : '';
+
+      const allowedPrev: MessageStatus[] =
+        nextStatus === MessageStatus.READ
+          ? [MessageStatus.PENDING, MessageStatus.SENT, MessageStatus.DELIVERED]
+          : [MessageStatus.PENDING, MessageStatus.SENT];
+
+      if (externalIds.length > 0) {
+        const targets = await prisma.message.findMany({
+          where: {
+            accountId,
+            direction: MessageDirection.OUTGOING,
+            externalId: { in: externalIds },
+            status: { in: allowedPrev },
+          },
+          select: { id: true },
+        });
+        if (targets.length > 0) {
+          await prisma.message.updateMany({
+            where: { id: { in: targets.map((t) => t.id) } },
+            data: { status: nextStatus },
+          });
+          emitToWorkspace(workspaceId, 'message:status', {
+            ids: targets.map((t) => t.id),
+            status: nextStatus,
+          });
+        }
+      } else if (senderExternalId) {
+        const contact = await prisma.contact.findFirst({
+          where: {
+            workspaceId,
+            OR: [
+              { waJid: senderExternalId },
+              { tgUserId: senderExternalId },
+              { maxUserId: senderExternalId },
+            ],
+          },
+          select: { id: true },
+        });
+        if (contact) {
+          const conv = await prisma.conversation.findFirst({
+            where: { workspaceId, contactId: contact.id, accountId, channel },
+            select: { id: true },
+          });
+          if (conv) {
+            await prisma.message.updateMany({
+              where: {
+                conversationId: conv.id,
+                direction: MessageDirection.OUTGOING,
+                status: { in: allowedPrev },
+              },
+              data: { status: nextStatus },
+            });
+            emitToWorkspace(workspaceId, 'message:status', {
+              conversationId: conv.id,
+              status: nextStatus,
+            });
+          }
+        }
+      }
       break;
     }
   }
