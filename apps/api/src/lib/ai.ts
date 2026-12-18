@@ -673,6 +673,9 @@ async function sendAiBubblesWithTyping(
 
       await new Promise((resolve) => setTimeout(resolve, typingSec * 1000));
 
+      // If the guest sent a newer message while we were "typing", abort this stale reply
+      if (pendingDebounces.has(conversationId)) return;
+
       const stillActive = await prisma.conversation.findFirst({
         where: { id: conversationId, workspaceId },
         include: { contact: true, account: true },
@@ -1155,6 +1158,21 @@ export function startAiFollowUpWorker() {
       const nowMs = Date.now();
       for (const settings of enabledWorkspaces) {
         if (!settings.apiKey?.trim()) continue;
+        // Quiet hours check (22:00–10:00 in club timezone) so follow-ups never wake guests up at night
+        const tz = ((settings as AiSettings & { timezone?: string }).timezone || 'Europe/Moscow').trim() || 'Europe/Moscow';
+        try {
+          const hourStr = new Intl.DateTimeFormat('en-GB', {
+            timeZone: tz,
+            hour: '2-digit',
+            hour12: false,
+          }).format(new Date(nowMs));
+          const clubHour = Number(hourStr);
+          if (Number.isFinite(clubHour) && (clubHour >= 22 || clubHour < 10)) {
+            continue;
+          }
+        } catch {
+          // ignore invalid timezone
+        }
         const delayMs = Math.max(5, settings.followUpDelayMinutes || 180) * 60_000;
         const maxCount = Math.max(1, Math.min(5, settings.followUpMaxCount || 2));
         const cutoff = new Date(nowMs - delayMs);
@@ -1200,10 +1218,12 @@ export function startAiFollowUpWorker() {
               data: { followUpCount: { increment: 1 }, lastOutgoingAt: new Date() },
             });
 
-            const followUpText = await generateConversationReply(settings.workspaceId, conv.id, {
+            const rawFollowUp = await generateConversationReply(settings.workspaceId, conv.id, {
               allowEscalation: false,
               followUpPrompt: settings.followUpPrompt,
             });
+            if (!rawFollowUp || /\[NO_REPLY\]/i.test(rawFollowUp)) continue;
+            const followUpText = sanitizeAiReply(rawFollowUp);
             if (!followUpText) continue;
 
             await sendAiBubblesWithTyping(

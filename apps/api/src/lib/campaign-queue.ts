@@ -21,6 +21,14 @@ interface CampaignJobData {
   workspaceId: string;
 }
 
+interface FallbackJobData {
+  workspaceId: string;
+  recipientId: string;
+  accountId: string;
+  channel: ChannelType;
+  text: string;
+}
+
 export async function scheduleNextCampaignStep(campaignId: string, workspaceId: string, delayMs = 0) {
   await campaignQueue.add(
     'send-next',
@@ -33,11 +41,107 @@ export async function scheduleNextCampaignStep(campaignId: string, workspaceId: 
   );
 }
 
+async function executeFallbackSend(data: FallbackJobData) {
+  const { workspaceId, recipientId, accountId, channel, text } = data;
+  const rec = await prisma.campaignRecipient.findUnique({
+    where: { id: recipientId },
+    include: { contact: true, campaign: true },
+  });
+  if (!rec || !rec.contact || !rec.campaign) return;
+  if (rec.campaign.status === CampaignStatus.PAUSED) return;
+
+  const account = await prisma.channelAccount.findFirst({
+    where: { id: accountId, workspaceId, status: AccountStatus.CONNECTED },
+  });
+  if (!account) return;
+
+  const now = new Date();
+  const conversation = await prisma.conversation.upsert({
+    where: {
+      workspaceId_contactId_channel_accountId: {
+        workspaceId,
+        contactId: rec.contact.id,
+        channel,
+        accountId: account.id,
+      },
+    },
+    create: {
+      workspaceId,
+      contactId: rec.contact.id,
+      accountId: account.id,
+      channel,
+      lastMessage: text.slice(0, 200),
+      lastMessageAt: now,
+      lastOutgoingAt: now,
+    },
+    update: {
+      lastMessage: text.slice(0, 200),
+      lastMessageAt: now,
+      lastOutgoingAt: now,
+    },
+    include: {
+      contact: true,
+      account: { select: { id: true, label: true, channel: true, phone: true } },
+    },
+  });
+
+  const message = await prisma.message.create({
+    data: {
+      conversationId: conversation.id,
+      accountId: account.id,
+      direction: MessageDirection.OUTGOING,
+      body: text,
+      status: MessageStatus.PENDING,
+    },
+  });
+
+  await prisma.$transaction([
+    prisma.campaignRecipient.update({
+      where: { id: recipientId },
+      data: {
+        status: RecipientStatus.QUEUED,
+        usedChannel: channel,
+        accountId: account.id,
+        error: null,
+      },
+    }),
+    prisma.channelAccount.update({
+      where: { id: account.id },
+      data: { sentToday: { increment: 1 } },
+    }),
+  ]);
+
+  emitToWorkspace(workspaceId, 'message:new', { conversation, message });
+
+  await sendWorkerCommand(channel, {
+    type: 'message.send',
+    accountId: account.id,
+    workspaceId,
+    payload: {
+      messageId: message.id,
+      recipientId,
+      phone: rec.contact.phone,
+      waJid: rec.contact.waJid,
+      tgUserId: rec.contact.tgUserId,
+      maxUserId: rec.contact.maxUserId,
+      contactName: extractFirstName(rec.contact.name) || undefined,
+      body: text,
+      simulateTyping: true,
+      typingStyle: 'campaign',
+    },
+  });
+}
+
 export function startCampaignWorker() {
-  const worker = new Worker<CampaignJobData>(
+  const worker = new Worker<CampaignJobData | FallbackJobData>(
     'campaign-send',
     async (job) => {
-      const { campaignId, workspaceId } = job.data;
+      if (job.name === 'fallback-send') {
+        await executeFallbackSend(job.data as FallbackJobData);
+        return;
+      }
+
+      const { campaignId, workspaceId } = job.data as CampaignJobData;
 
       const campaign = await prisma.campaign.findUnique({
         where: { id: campaignId },
@@ -151,6 +255,7 @@ export function startCampaignWorker() {
       }
 
       // Upsert conversation so outgoing message appears in Unified Inbox immediately
+      const now = new Date();
       const conversation = await prisma.conversation.upsert({
         where: {
           workspaceId_contactId_channel_accountId: {
@@ -166,11 +271,13 @@ export function startCampaignWorker() {
           accountId: chosenAccount.id,
           channel: chosenChannel,
           lastMessage: text.slice(0, 200),
-          lastMessageAt: new Date(),
+          lastMessageAt: now,
+          lastOutgoingAt: now,
         },
         update: {
           lastMessage: text.slice(0, 200),
-          lastMessageAt: new Date(),
+          lastMessageAt: now,
+          lastOutgoingAt: now,
         },
         include: {
           contact: true,
@@ -369,86 +476,23 @@ export async function fallbackCampaignRecipient(opts: {
   const chosenAccount = nextAccount;
   const chosenChannel = nextChannel;
 
-  // Anti-fraud jitter delay (3.5 - 7.5 sec) before sending on the fallback messenger
+  // Anti-fraud jitter delay (3.5 - 7.5 sec) via durable BullMQ delayed job (survives restarts/deploys)
   const jitterMs = Math.floor(3500 + Math.random() * 4000);
-  setTimeout(async () => {
-    try {
-      const conversation = await prisma.conversation.upsert({
-        where: {
-          workspaceId_contactId_channel_accountId: {
-            workspaceId,
-            contactId: rec.contact.id,
-            channel: chosenChannel,
-            accountId: chosenAccount.id,
-          },
-        },
-        create: {
-          workspaceId,
-          contactId: rec.contact.id,
-          accountId: chosenAccount.id,
-          channel: chosenChannel,
-          lastMessage: text.slice(0, 200),
-          lastMessageAt: new Date(),
-        },
-        update: {
-          lastMessage: text.slice(0, 200),
-          lastMessageAt: new Date(),
-        },
-        include: {
-          contact: true,
-          account: { select: { id: true, label: true, channel: true, phone: true } },
-        },
-      });
-
-      const message = await prisma.message.create({
-        data: {
-          conversationId: conversation.id,
-          accountId: chosenAccount.id,
-          direction: MessageDirection.OUTGOING,
-          body: text,
-          status: MessageStatus.PENDING,
-        },
-      });
-
-      await prisma.$transaction([
-        prisma.campaignRecipient.update({
-          where: { id: recipientId },
-          data: {
-            status: RecipientStatus.QUEUED,
-            usedChannel: chosenChannel,
-            accountId: chosenAccount.id,
-            error: null,
-          },
-        }),
-        prisma.channelAccount.update({
-          where: { id: chosenAccount.id },
-          data: { sentToday: { increment: 1 } },
-        }),
-      ]);
-
-      emitToWorkspace(workspaceId, 'message:new', { conversation, message });
-
-      await sendWorkerCommand(chosenChannel, {
-        type: 'message.send',
-        accountId: chosenAccount.id,
-        workspaceId,
-        payload: {
-          messageId: message.id,
-          recipientId,
-          phone: rec.contact.phone,
-          waJid: rec.contact.waJid,
-          tgUserId: rec.contact.tgUserId,
-          maxUserId: rec.contact.maxUserId,
-          contactName: extractFirstName(rec.contact.name) || undefined,
-          body: text,
-          simulateTyping: true,
-          typingStyle: 'campaign',
-        },
-      });
-    } catch (err) {
-      console.error('[campaign-queue] Fallback send failed:', err);
+  await campaignQueue.add(
+    'fallback-send',
+    {
+      workspaceId,
+      recipientId,
+      accountId: chosenAccount.id,
+      channel: chosenChannel,
+      text,
+    } satisfies FallbackJobData,
+    {
+      delay: jitterMs,
+      removeOnComplete: true,
+      removeOnFail: 100,
     }
-  }, jitterMs);
+  );
 
   return true;
 }
