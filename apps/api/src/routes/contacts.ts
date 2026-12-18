@@ -14,6 +14,7 @@ const importContactsSchema = z.object({
         phone: z.string(),
         name: z.string().optional(),
         tags: z.array(z.string()).optional(),
+        notes: z.string().max(2000).optional(),
       })
     )
     .min(1)
@@ -76,10 +77,12 @@ export async function contactRoutes(app: FastifyInstance) {
           phone,
           name: item.name?.trim() || null,
           tags: item.tags || [],
+          notes: item.notes?.trim() || null,
         },
         update: {
           ...(item.name ? { name: item.name.trim() } : {}),
           ...(item.tags && item.tags.length > 0 ? { tags: item.tags } : {}),
+          ...(item.notes !== undefined ? { notes: item.notes.trim() || null } : {}),
         },
       });
       imported++;
