@@ -213,8 +213,12 @@ export function buildSystemPrompt(
   parts.push(
     `\nКАК ОБЩАТЬСЯ КАК ЖИВОЙ ЧЕЛОВЕК (ОЧЕНЬ ВАЖНО):` +
       `\n- Пиши просто, естественно и коротко — как реальный администратор клуба в мессенджере. Без канцеляризмов («бронь подтверждена: ...», «к сожалению, назвать не смогу», «буду рад помочь»).` +
+      `\n- Держи ЕДИНОЕ обращение («ты» ИЛИ «вы») на протяжении всего диалога! Посмотри предыдущие сообщения: если уже общались на «ты» — продолжай строго на «ты», если на «вы» — на «вы», никогда не перескакивай.` +
       `\n- Никогда не повторяй свою же фразу из прошлого сообщения (например, два раза подряд «Секунду, уточню у админа»).` +
       `\n- КОГДА ЛУЧШЕ ПРОМОЛЧАТЬ: если гость просто написал короткую реакцию/подтверждение («ок», «окей», «лады», «хорошо», «понял», «жду», «спс», «спасибо», «до вечера», «👍») после того, как ты уже пообещал(а) уточнить у админа ИЛИ уже закрыл(а) вопрос/бронь — верни строго один тег [NO_REPLY] без какого-либо другого текста! Живой человек не отвечает новым абзацем на каждое «ок».` +
+      `\n\nРАСЧЁТ ЦЕНЫ ПО ВРЕМЕНИ:` +
+      `\n- Если гость спрашивает, сколько будет стоить сессия на конкретный интервал (например, «приду через 2 часа и просижу до 12 дня») — посчитай САМ по прайсу из Базы знаний, НЕ делай [ESCALATE] ради расчёта!` +
+      `\n- Внимательно разбей ВЕСЬ интервал от точного времени прихода (текущее время + смещение) до времени ухода на все отрезки (например: 20:40–22:00 вечерний + 22:00–08:00 ночной + 08:00–12:00 дневной), НЕ пропускай ни одного часа до начала ночного пакета, и сложи все части.` +
       `\n\nГРАНИЦЫ РОЛИ (СТРОГО):` +
       `\n- Ты общаешься ТОЛЬКО по вопросам клуба (тарифы, зоны, железо, свободные ПК, бронь, адрес, игры, акции, режим работы).` +
       `\n- НЕ отвечай на посторонние темы (маршруты в другие города, математика/число Пи, домашние задания, политика, погода и т.д.) — вежливо скажи, что помогаешь только по вопросам клуба.` +
@@ -301,16 +305,30 @@ export function buildSystemPrompt(
   return parts.join('\n');
 }
 
+export function sanitizeAiReply(raw: string): string {
+  return raw
+    .replace(/\[ESCALATE(?::[^\]]*)?\]/gi, '')
+    .replace(/\[NO_REPLY\]/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 export function parseEscalation(
   rawReply: string,
   fallbackClientPhrase: string
 ): { isEscalation: boolean; questionForManager: string; clientReply: string } {
   const match = rawReply.match(/\[ESCALATE:\s*([^\]]+)\]\s*([\s\S]*)/i);
   if (!match) {
-    return { isEscalation: false, questionForManager: '', clientReply: rawReply.trim() };
+    return {
+      isEscalation: false,
+      questionForManager: '',
+      clientReply: sanitizeAiReply(rawReply),
+    };
   }
   const questionForManager = match[1].trim();
-  const clientReply = match[2].trim() || fallbackClientPhrase || 'Секунду, уточню информацию и сразу вернусь к вам!';
+  const cleanedReply = sanitizeAiReply(match[2]);
+  const clientReply =
+    cleanedReply || fallbackClientPhrase || 'Секунду, уточню информацию и сразу вернусь к вам!';
   return { isEscalation: true, questionForManager, clientReply };
 }
 
@@ -455,7 +473,7 @@ export async function generateConversationReply(
   });
 
   if (options?.managerNote) {
-    systemContent += `\n\nВАЖНОЕ УТОЧНЕНИЕ ОТ АДМИНИСТРАТОРА КЛУБА В ЗАЛЕ (только что получил(а) эту информацию, теперь красиво и естественно вернись к гостю с этим ответом, НЕ используй тег [ESCALATE] и НЕ называй админа «мастером»):\n${options.managerNote}`;
+    systemContent += `\n\nВАЖНОЕ УТОЧНЕНИЕ ОТ АДМИНИСТРАТОРА КЛУБА В ЗАЛЕ (только что получил(а) эту информацию, теперь красиво и естественно вернись к гостю с этим ответом, НИКОГДА не пиши тег [ESCALATE] и НЕ называй админа «мастером»):\n${options.managerNote}\nСТРОГО: в этом сообщении ты НЕ отправляешь новый запрос админу — поэтому НЕ пиши «сейчас уточню другие машины/места». Если место занято, просто сообщи об этом и спроси гостя, какой другой вариант или время ему подобрать.`;
   }
 
   if (options?.followUpPrompt) {
@@ -839,38 +857,46 @@ async function processBufferedIncomingMessage(
       select: { id: true },
     });
 
-    if (!recentEsc) {
-      const escalation = await prisma.aiEscalation.create({
-        data: {
-          workspaceId,
-          conversationId: freshConv.id,
-          clientMessage: combinedIncomingText,
-          questionForManager: parsed.questionForManager,
-        },
-        include: {
-          conversation: {
-            include: {
-              contact: true,
-              account: { select: { id: true, label: true, channel: true } },
-            },
-          },
-        },
-      });
-      emitToWorkspace(workspaceId, 'escalation:new', escalation);
+    if (recentEsc) {
+      await setAiTypingState(workspaceId, conversationId, false);
+      return;
+    }
 
-      // Notify manager in Telegram if configured
-      notifyManagerTelegramEscalation({
-        botToken: settings.tgNotifyBotToken,
-        chatId: settings.tgNotifyChatId,
-        escalationId: escalation.id,
-        contactName: freshConv.contact.name,
-        contactPhone: freshConv.contact.phone,
-        channel: freshConv.channel,
+    const escalation = await prisma.aiEscalation.create({
+      data: {
+        workspaceId,
+        conversationId: freshConv.id,
         clientMessage: combinedIncomingText,
         questionForManager: parsed.questionForManager,
-        aiMemory: freshConv.contact.aiMemory,
-      }).catch((err) => console.error('[ai] TG notify error:', err));
-    }
+      },
+      include: {
+        conversation: {
+          include: {
+            contact: true,
+            account: { select: { id: true, label: true, channel: true } },
+          },
+        },
+      },
+    });
+    emitToWorkspace(workspaceId, 'escalation:new', escalation);
+
+    // Notify manager in Telegram if configured
+    notifyManagerTelegramEscalation({
+      botToken: settings.tgNotifyBotToken,
+      chatId: settings.tgNotifyChatId,
+      escalationId: escalation.id,
+      contactName: freshConv.contact.name,
+      contactPhone: freshConv.contact.phone,
+      channel: freshConv.channel,
+      clientMessage: combinedIncomingText,
+      questionForManager: parsed.questionForManager,
+      aiMemory: freshConv.contact.aiMemory,
+    }).catch((err) => console.error('[ai] TG notify error:', err));
+  }
+
+  if (!replyText) {
+    await setAiTypingState(workspaceId, conversationId, false);
+    return;
   }
 
   await sendAiBubblesWithTyping(
@@ -903,10 +929,11 @@ export async function resolveEscalationWithAi(
     throw new Error('Запрос на уточнение не найден');
   }
 
-  const replyText = await generateConversationReply(workspaceId, escalation.conversationId, {
+  const rawReplyText = await generateConversationReply(workspaceId, escalation.conversationId, {
     allowEscalation: false,
     managerNote: `Твой вопрос менеджеру был: "${escalation.questionForManager}".\nОтвет менеджера: "${managerAnswer}"`,
   });
+  const replyText = sanitizeAiReply(rawReplyText) || managerAnswer.trim();
 
   const updated = await prisma.aiEscalation.update({
     where: { id: escalation.id },
@@ -995,7 +1022,8 @@ export async function extractClientMemory(workspaceId: string, conversationId: s
           `3. НИКОГДА не сохраняй временные действия, вопросы или пересказ диалога вроде «Клиент уточняет...», «Клиент спрашивает...».\n` +
           `4. В "name" возвращай ТОЛЬКО настоящее личное имя (например «Андрей», «Дима»), если гость сам назвал его в диалоге; НЕ возвращай фамилию, никнейм или пустое значение.\n` +
           `5. Максимум 10 коротких полей. Заменяй старое значение по тому же ключу без дублей.\n` +
-          `6. В "tags" выбирай ТОЛЬКО теги из списка доступных авто-тегов (0–3 самых точных текущих тега).`,
+          `6. В "tags" выбирай ТОЛЬКО теги из списка доступных авто-тегов (0–3 самых точных текущих тега).\n` +
+          `7. НИКОГДА не сохраняй «Бронь: ...», если гость только спросил о ней, админ ещё проверяет или в брони отказали (занято / не выйдет). Сохраняй «Бронь: ...» ТОЛЬКО когда бронь явно подтверждена! Если ранее записанная бронь отменена или отклонена — обязательно удали её из "facts".`,
       },
       { role: 'user', content: dialogText },
     ]
