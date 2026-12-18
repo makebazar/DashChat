@@ -13,6 +13,8 @@ export interface WorkerCommand {
     | 'session.submit_password'
     | 'contacts.check'
     | 'message.send'
+    | 'message.edit'
+    | 'message.delete'
     | 'profile.get'
     | 'profile.update'
     | 'chats.sync'

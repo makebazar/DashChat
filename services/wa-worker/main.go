@@ -843,6 +843,79 @@ func extractText(msg *waE2E.Message) string {
 	return ""
 }
 
+func (m *Manager) editMessage(ctx context.Context, cmd WorkerCommand) {
+	phone, _ := cmd.Payload["phone"].(string)
+	waJidStr, _ := cmd.Payload["waJid"].(string)
+	externalID, _ := cmd.Payload["externalId"].(string)
+	body, _ := cmd.Payload["body"].(string)
+	if externalID == "" || body == "" {
+		return
+	}
+
+	m.mu.RLock()
+	entry, ok := m.sessions[cmd.AccountID]
+	m.mu.RUnlock()
+	if !ok || !entry.Client.IsConnected() {
+		return
+	}
+
+	var jid types.JID
+	if waJidStr != "" {
+		if parsed, err := types.ParseJID(waJidStr); err == nil {
+			jid = parsed
+		}
+	}
+	if jid.IsEmpty() {
+		digits := strings.TrimPrefix(phone, "+")
+		if digits == "" {
+			return
+		}
+		jid = types.NewJID(digits, types.DefaultUserServer)
+	}
+
+	editMsg := entry.Client.BuildEdit(jid, types.MessageID(externalID), &waE2E.Message{
+		Conversation: proto.String(body),
+	})
+	if _, err := entry.Client.SendMessage(ctx, jid, editMsg); err != nil {
+		log.Printf("[wa-worker] editMessage error for %s: %v", externalID, err)
+	}
+}
+
+func (m *Manager) deleteMessage(ctx context.Context, cmd WorkerCommand) {
+	phone, _ := cmd.Payload["phone"].(string)
+	waJidStr, _ := cmd.Payload["waJid"].(string)
+	externalID, _ := cmd.Payload["externalId"].(string)
+	if externalID == "" {
+		return
+	}
+
+	m.mu.RLock()
+	entry, ok := m.sessions[cmd.AccountID]
+	m.mu.RUnlock()
+	if !ok || !entry.Client.IsConnected() {
+		return
+	}
+
+	var jid types.JID
+	if waJidStr != "" {
+		if parsed, err := types.ParseJID(waJidStr); err == nil {
+			jid = parsed
+		}
+	}
+	if jid.IsEmpty() {
+		digits := strings.TrimPrefix(phone, "+")
+		if digits == "" {
+			return
+		}
+		jid = types.NewJID(digits, types.DefaultUserServer)
+	}
+
+	revokeMsg := entry.Client.BuildRevoke(jid, types.EmptyJID, types.MessageID(externalID))
+	if _, err := entry.Client.SendMessage(ctx, jid, revokeMsg); err != nil {
+		log.Printf("[wa-worker] deleteMessage error for %s: %v", externalID, err)
+	}
+}
+
 func main() {
 	redisURL := os.Getenv("REDIS_URL")
 	if redisURL == "" {
@@ -898,6 +971,10 @@ func main() {
 				go manager.checkContacts(ctx, cmd)
 			case "message.send":
 				go manager.sendMessage(ctx, cmd)
+			case "message.edit":
+				go manager.editMessage(ctx, cmd)
+			case "message.delete":
+				go manager.deleteMessage(ctx, cmd)
 			case "profile.get":
 				go manager.getProfile(ctx, cmd)
 			case "profile.update":

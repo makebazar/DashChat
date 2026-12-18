@@ -323,6 +323,134 @@ export async function conversationRoutes(app: FastifyInstance) {
     return reply.status(201).send(message);
   });
 
+  app.patch(
+    '/api/conversations/:id/messages/:messageId',
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const { workspaceId } = request.auth!;
+      const { id, messageId } = request.params as { id: string; messageId: string };
+      const bodyText = String((request.body as { body?: string })?.body || '').trim();
+      if (!bodyText) {
+        return reply.status(400).send({ error: 'Текст сообщения не может быть пустым' });
+      }
+
+      const conversation = await prisma.conversation.findFirst({
+        where: { id, workspaceId },
+        include: { contact: true },
+      });
+      if (!conversation) return reply.status(404).send({ error: 'Чат не найден' });
+
+      const existing = await prisma.message.findFirst({
+        where: { id: messageId, conversationId: conversation.id },
+      });
+      if (!existing) return reply.status(404).send({ error: 'Сообщение не найдено' });
+      if (existing.direction !== MessageDirection.OUTGOING) {
+        return reply.status(400).send({ error: 'Редактировать можно только исходящие сообщения' });
+      }
+
+      const updated = await prisma.message.update({
+        where: { id: existing.id },
+        data: { body: bodyText },
+      });
+
+      // Refresh conversation preview if this was the latest message
+      const latest = await prisma.message.findFirst({
+        where: { conversationId: conversation.id },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true },
+      });
+      if (latest?.id === updated.id) {
+        await prisma.conversation.update({
+          where: { id: conversation.id },
+          data: { lastMessage: bodyText.slice(0, 200) },
+        });
+      }
+
+      emitToWorkspace(workspaceId, 'message:updated', updated);
+
+      if (existing.externalId && existing.status !== MessageStatus.FAILED) {
+        await sendWorkerCommand(conversation.channel, {
+          type: 'message.edit',
+          accountId: conversation.accountId,
+          workspaceId,
+          payload: {
+            messageId: existing.id,
+            externalId: existing.externalId,
+            phone: conversation.contact.phone,
+            waJid: conversation.contact.waJid,
+            tgUserId: conversation.contact.tgUserId,
+            maxUserId: conversation.contact.maxUserId,
+            body: bodyText,
+          },
+        });
+      }
+
+      return updated;
+    }
+  );
+
+  app.delete(
+    '/api/conversations/:id/messages/:messageId',
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const { workspaceId } = request.auth!;
+      const { id, messageId } = request.params as { id: string; messageId: string };
+
+      const conversation = await prisma.conversation.findFirst({
+        where: { id, workspaceId },
+        include: { contact: true },
+      });
+      if (!conversation) return reply.status(404).send({ error: 'Чат не найден' });
+
+      const existing = await prisma.message.findFirst({
+        where: { id: messageId, conversationId: conversation.id },
+      });
+      if (!existing) return reply.status(404).send({ error: 'Сообщение не найдено' });
+
+      if (
+        existing.externalId &&
+        existing.direction === MessageDirection.OUTGOING &&
+        existing.status !== MessageStatus.FAILED
+      ) {
+        await sendWorkerCommand(conversation.channel, {
+          type: 'message.delete',
+          accountId: conversation.accountId,
+          workspaceId,
+          payload: {
+            messageId: existing.id,
+            externalId: existing.externalId,
+            phone: conversation.contact.phone,
+            waJid: conversation.contact.waJid,
+            tgUserId: conversation.contact.tgUserId,
+            maxUserId: conversation.contact.maxUserId,
+          },
+        });
+      }
+
+      await prisma.message.delete({ where: { id: existing.id } });
+
+      const remaining = await prisma.message.findFirst({
+        where: { conversationId: conversation.id },
+        orderBy: { createdAt: 'desc' },
+        select: { body: true, createdAt: true },
+      });
+      await prisma.conversation.update({
+        where: { id: conversation.id },
+        data: {
+          lastMessage: remaining ? remaining.body.slice(0, 200) : '',
+          ...(remaining ? { lastMessageAt: remaining.createdAt } : {}),
+        },
+      });
+
+      emitToWorkspace(workspaceId, 'message:deleted', {
+        conversationId: conversation.id,
+        messageId: existing.id,
+      });
+
+      return { ok: true, id: existing.id };
+    }
+  );
+
   app.post('/api/conversations/:id/ai-suggest', { preHandler: requireAuth }, async (request, reply) => {
     const { workspaceId } = request.auth!;
     const { id } = request.params as { id: string };

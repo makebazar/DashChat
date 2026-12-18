@@ -702,6 +702,65 @@ class TelegramManager:
         except Exception as exc:
             print(f"[tg-worker] send_typing error: {exc}")
 
+    async def edit_message(self, cmd: dict):
+        account_id = cmd["accountId"]
+        payload = cmd.get("payload", {})
+        external_id = payload.get("externalId")
+        tg_user_id = payload.get("tgUserId")
+        phone = payload.get("phone", "")
+        body = str(payload.get("body") or "").strip()
+        if not external_id or not body:
+            return
+        state = self.sessions.get(account_id)
+        if not state or not state.client.is_connected():
+            return
+        try:
+            target = None
+            if tg_user_id:
+                try:
+                    target = await state.client.get_input_entity(int(tg_user_id))
+                except Exception:
+                    target = None
+            if target is None and phone:
+                try:
+                    target = await state.client.get_input_entity(phone)
+                except Exception:
+                    target = None
+            if target is None:
+                return
+            await state.client.edit_message(target, int(external_id), body)
+        except Exception as exc:
+            print(f"[tg-worker] edit_message error: {exc}")
+
+    async def delete_message(self, cmd: dict):
+        account_id = cmd["accountId"]
+        payload = cmd.get("payload", {})
+        external_id = payload.get("externalId")
+        tg_user_id = payload.get("tgUserId")
+        phone = payload.get("phone", "")
+        if not external_id:
+            return
+        state = self.sessions.get(account_id)
+        if not state or not state.client.is_connected():
+            return
+        try:
+            target = None
+            if tg_user_id:
+                try:
+                    target = await state.client.get_input_entity(int(tg_user_id))
+                except Exception:
+                    target = None
+            if target is None and phone:
+                try:
+                    target = await state.client.get_input_entity(phone)
+                except Exception:
+                    target = None
+            if target is None:
+                return
+            await state.client.delete_messages(target, [int(external_id)], revoke=True)
+        except Exception as exc:
+            print(f"[tg-worker] delete_message error: {exc}")
+
 
 async def main():
     rdb = aioredis.from_url(REDIS_URL, decode_responses=True)
@@ -741,6 +800,10 @@ async def main():
                 asyncio.create_task(manager.check_contacts(cmd))
             elif cmd_type == "message.send":
                 asyncio.create_task(manager.send_message(cmd))
+            elif cmd_type == "message.edit":
+                asyncio.create_task(manager.edit_message(cmd))
+            elif cmd_type == "message.delete":
+                asyncio.create_task(manager.delete_message(cmd))
             elif cmd_type == "profile.get":
                 asyncio.create_task(manager.get_profile(cmd))
             elif cmd_type == "profile.update":

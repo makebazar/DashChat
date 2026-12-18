@@ -977,6 +977,49 @@ class MaxManager:
         except Exception as exc:
             print(f"[max-worker] send_typing error: {exc}")
 
+    async def edit_message(self, cmd: dict):
+        account_id = cmd["accountId"]
+        payload = cmd.get("payload", {})
+        external_id = str(payload.get("externalId") or "").strip()
+        max_user_id = payload.get("maxUserId")
+        phone = payload.get("phone", "")
+        body = str(payload.get("body") or "").strip()
+        if not external_id or not body:
+            return
+        state = self.sessions.get(account_id)
+        if not state or not state.client.is_connected:
+            return
+        try:
+            _, chat_id = await self._resolve_target_chat(state, max_user_id, phone)
+            if chat_id is None:
+                return
+            edit_fn = getattr(state.client, "edit_message", None)
+            if callable(edit_fn):
+                await edit_fn(chat_id=chat_id, message_id=external_id, text=body)
+        except Exception as exc:
+            print(f"[max-worker] edit_message error: {exc}")
+
+    async def delete_message(self, cmd: dict):
+        account_id = cmd["accountId"]
+        payload = cmd.get("payload", {})
+        external_id = str(payload.get("externalId") or "").strip()
+        max_user_id = payload.get("maxUserId")
+        phone = payload.get("phone", "")
+        if not external_id:
+            return
+        state = self.sessions.get(account_id)
+        if not state or not state.client.is_connected:
+            return
+        try:
+            _, chat_id = await self._resolve_target_chat(state, max_user_id, phone)
+            if chat_id is None:
+                return
+            del_fn = getattr(state.client, "delete_message", None)
+            if callable(del_fn):
+                await del_fn(chat_id=chat_id, message_ids=[external_id], for_me=False)
+        except Exception as exc:
+            print(f"[max-worker] delete_message error: {exc}")
+
 
 async def main():
     rdb = aioredis.from_url(REDIS_URL, decode_responses=True)
@@ -1013,6 +1056,10 @@ async def main():
                 asyncio.create_task(manager.check_contacts(cmd))
             elif cmd_type == "message.send":
                 asyncio.create_task(manager.send_message(cmd))
+            elif cmd_type == "message.edit":
+                asyncio.create_task(manager.edit_message(cmd))
+            elif cmd_type == "message.delete":
+                asyncio.create_task(manager.delete_message(cmd))
             elif cmd_type == "profile.get":
                 asyncio.create_task(manager.get_profile(cmd))
             elif cmd_type == "profile.update":
