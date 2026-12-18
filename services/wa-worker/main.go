@@ -262,9 +262,10 @@ func (m *Manager) connectSession(rootCtx context.Context, accountID, workspaceID
 			if v.Info.IsFromMe || v.Info.IsGroup {
 				return
 			}
-			body := extractText(v.Message)
-			imgMsg := v.Message.GetImageMessage()
-			docMsg := v.Message.GetDocumentMessage()
+			innerMsg := unwrapMessage(v.Message)
+			body := extractText(innerMsg)
+			imgMsg := innerMsg.GetImageMessage()
+			docMsg := innerMsg.GetDocumentMessage()
 			if body == "" && imgMsg != nil {
 				body = imgMsg.GetCaption()
 			}
@@ -858,7 +859,35 @@ func (m *Manager) sendTyping(ctx context.Context, cmd WorkerCommand) {
 	_ = entry.Client.SendChatPresence(ctx, targetJID, types.ChatPresencePaused, types.ChatPresenceMediaText)
 }
 
+func unwrapMessage(msg *waE2E.Message) *waE2E.Message {
+	for i := 0; i < 4 && msg != nil; i++ {
+		if em := msg.GetEphemeralMessage(); em != nil && em.GetMessage() != nil {
+			msg = em.GetMessage()
+			continue
+		}
+		if vo := msg.GetViewOnceMessage(); vo != nil && vo.GetMessage() != nil {
+			msg = vo.GetMessage()
+			continue
+		}
+		if vo2 := msg.GetViewOnceMessageV2(); vo2 != nil && vo2.GetMessage() != nil {
+			msg = vo2.GetMessage()
+			continue
+		}
+		if dwc := msg.GetDocumentWithCaptionMessage(); dwc != nil && dwc.GetMessage() != nil {
+			msg = dwc.GetMessage()
+			continue
+		}
+		if ed := msg.GetEditedMessage(); ed != nil && ed.GetMessage() != nil {
+			msg = ed.GetMessage()
+			continue
+		}
+		break
+	}
+	return msg
+}
+
 func extractText(msg *waE2E.Message) string {
+	msg = unwrapMessage(msg)
 	if msg == nil {
 		return ""
 	}
