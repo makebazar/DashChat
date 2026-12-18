@@ -243,6 +243,7 @@ func (m *Manager) connectSession(rootCtx context.Context, accountID, workspaceID
 			if client.Store.ID != nil {
 				phone = "+" + client.Store.ID.User
 			}
+			_ = client.SendPresence(sessionCtx, types.PresenceAvailable)
 			m.publish(rootCtx, WorkerEvent{
 				Type:        "session.status",
 				AccountID:   accountID,
@@ -689,8 +690,18 @@ func (m *Manager) sendMessage(ctx context.Context, cmd WorkerCommand) {
 				durMs = 6800
 			}
 		}
-		_ = entry.Client.SendChatPresence(ctx, targetJID, types.ChatPresenceComposing, types.ChatPresenceMediaText)
-		time.Sleep(time.Duration(durMs) * time.Millisecond)
+		_ = entry.Client.SendPresence(ctx, types.PresenceAvailable)
+		deadline := time.Now().Add(time.Duration(durMs) * time.Millisecond)
+		for time.Now().Before(deadline) {
+			_ = entry.Client.SendChatPresence(ctx, targetJID, types.ChatPresenceComposing, types.ChatPresenceMediaText)
+			rem := time.Until(deadline)
+			if rem > 4*time.Second {
+				rem = 4 * time.Second
+			}
+			if rem > 0 {
+				time.Sleep(rem)
+			}
+		}
 		_ = entry.Client.SendChatPresence(ctx, targetJID, types.ChatPresencePaused, types.ChatPresenceMediaText)
 	}
 
@@ -835,6 +846,9 @@ func (m *Manager) sendTyping(ctx context.Context, cmd WorkerCommand) {
 		digits := strings.TrimPrefix(phone, "+")
 		targetJID = types.NewJID(digits, types.DefaultUserServer)
 	}
+
+	// Set online presence first — WhatsApp ignores ChatPresenceComposing while offline
+	_ = entry.Client.SendPresence(ctx, types.PresenceAvailable)
 
 	// Mark last incoming message as read (blue checkmarks)
 	entry.LastMu.Lock()
