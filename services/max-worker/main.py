@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import os
+import random
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional
@@ -314,34 +315,87 @@ class MaxManager:
         phones = cmd.get("payload", {}).get("phones", [])
         state = self.sessions.get(account_id)
         if not state or not state.client.is_connected:
+            print(f"[max-worker] check_contacts skipped: account {account_id} not connected")
             return
 
         results = []
-        for p in phones:
-            try:
-                user = await state.client.search_by_phone(p)
-                if user and getattr(user, "id", None):
-                    results.append(
-                        {
-                            "phone": p,
-                            "exists": True,
-                            "externalId": str(user.id),
-                        }
-                    )
-                else:
-                    results.append({"phone": p, "exists": False})
-            except Exception as exc:
-                err_str = str(exc).lower()
-                if "not found" in err_str or "not_found" in err_str or "user" in err_str:
-                    results.append({"phone": p, "exists": False})
-                else:
-                    print(f"[max-worker] search_by_phone error for {p}: {exc}")
-                    results.append({"phone": p, "exists": False})
+        consecutive_errors = 0
+        checked_in_window = 0
 
-            if len(results) >= 10:
+        for idx, p in enumerate(phones):
+            if not state.client.is_connected:
+                print(f"[max-worker] check_contacts stopped early at {idx}/{len(phones)}: disconnected")
+                break
+
+            attempts = 0
+            stop_all = False
+
+            while attempts < 3:
+                attempts += 1
+                try:
+                    user = await state.client.search_by_phone(p)
+                    consecutive_errors = 0
+                    if user and getattr(user, "id", None):
+                        results.append(
+                            {
+                                "phone": p,
+                                "exists": True,
+                                "externalId": str(user.id),
+                            }
+                        )
+                    else:
+                        results.append({"phone": p, "exists": False})
+                    break
+                except Exception as exc:
+                    err_str = str(exc).lower()
+                    # Only treat explicit "not found" responses as genuinely absent
+                    is_not_found = (
+                        "not found" in err_str
+                        or "not_found" in err_str
+                        or "contact.not.found" in err_str
+                        or "user.not.found" in err_str
+                        or "invalid phone" in err_str
+                        or "phone.invalid" in err_str
+                    )
+                    if is_not_found:
+                        consecutive_errors = 0
+                        results.append({"phone": p, "exists": False})
+                        break
+
+                    # Rate limit / flood / temporary error: NEVER mark exists=False!
+                    consecutive_errors += 1
+                    print(
+                        f"[max-worker] search_by_phone error for {p} "
+                        f"(attempt {attempts}, consecutive={consecutive_errors}): {exc}"
+                    )
+
+                    if consecutive_errors >= 4:
+                        print(
+                            f"[max-worker] Stopping check_contacts at {idx}/{len(phones)} "
+                            f"due to repeated rate-limit/errors (remaining phones left untouched)"
+                        )
+                        stop_all = True
+                        break
+
+                    backoff = 30 * (2 ** (consecutive_errors - 1))  # 30s, 60s, 120s
+                    print(f"[max-worker] Backing off {backoff}s before retry...")
+                    await asyncio.sleep(backoff)
+
+            if len(results) >= 5:
                 await self.publish("contacts.check_result", account_id, workspace_id, {"results": results})
                 results = []
-            await asyncio.sleep(1.2)
+
+            if stop_all:
+                break
+
+            checked_in_window += 1
+            if checked_in_window >= 15 and idx < len(phones) - 1:
+                checked_in_window = 0
+                pause = random.uniform(15.0, 22.0)
+                print(f"[max-worker] Checked 15 phones, cooling down {pause:.1f}s...")
+                await asyncio.sleep(pause)
+            elif idx < len(phones) - 1:
+                await asyncio.sleep(random.uniform(2.5, 4.5))
 
         if results:
             await self.publish("contacts.check_result", account_id, workspace_id, {"results": results})

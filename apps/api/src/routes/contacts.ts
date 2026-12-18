@@ -22,6 +22,8 @@ const importContactsSchema = z.object({
 
 const checkContactsSchema = z.object({
   contactIds: z.array(z.string()).optional(),
+  phones: z.array(z.string()).optional(),
+  recheckFalse: z.boolean().optional().default(false),
   channels: z
     .array(z.nativeEnum(ChannelType))
     .default([ChannelType.WHATSAPP, ChannelType.TELEGRAM, ChannelType.MAX]),
@@ -47,7 +49,7 @@ export async function contactRoutes(app: FastifyInstance) {
     return prisma.contact.findMany({
       where,
       orderBy: { createdAt: 'desc' },
-      take: 500,
+      take: 5000,
     });
   });
 
@@ -92,14 +94,20 @@ export async function contactRoutes(app: FastifyInstance) {
     if (!parsed.success) {
       return reply.status(400).send({ error: parsed.error.flatten() });
     }
-    const { contactIds, channels } = parsed.data;
+    const { contactIds, phones, recheckFalse, channels } = parsed.data;
+
+    const normalizedPhones =
+      phones && phones.length > 0
+        ? phones.map((p) => normalizePhone(p)).filter((p): p is string => Boolean(p))
+        : [];
 
     const contacts = await prisma.contact.findMany({
       where: {
         workspaceId,
         ...(contactIds && contactIds.length > 0 ? { id: { in: contactIds } } : {}),
+        ...(normalizedPhones.length > 0 ? { phone: { in: normalizedPhones } } : {}),
       },
-      take: 500,
+      take: 5000,
     });
 
     if (contacts.length === 0) {
@@ -119,13 +127,20 @@ export async function contactRoutes(app: FastifyInstance) {
       let cachedHits = 0;
 
       for (const c of contacts) {
-        const cachedRaw = await redis.get(`check:${channel}:${c.phone}`);
+        const cacheKey = `check:${channel}:${c.phone}`;
+        const cachedRaw = await redis.get(cacheKey);
         if (cachedRaw) {
           const cached = JSON.parse(cachedRaw) as {
             exists: boolean;
             externalId?: string;
             username?: string;
           };
+          // If recheckFalse is requested, drop cached negative results and re-query
+          if (recheckFalse && !cached.exists) {
+            await redis.del(cacheKey);
+            phonesToQuery.push(c.phone);
+            continue;
+          }
           const updateData: Record<string, unknown> = { checkedAt: new Date() };
           if (channel === ChannelType.WHATSAPP) {
             updateData.hasWhatsApp = cached.exists;
@@ -145,6 +160,25 @@ export async function contactRoutes(app: FastifyInstance) {
           emitToWorkspace(workspaceId, 'contact:updated', updated);
           cachedHits++;
         } else {
+          // If already marked true in DB, skip redundant check
+          if (
+            (channel === ChannelType.WHATSAPP && c.hasWhatsApp === true) ||
+            (channel === ChannelType.TELEGRAM && c.hasTelegram === true) ||
+            (channel === ChannelType.MAX && c.hasMax === true)
+          ) {
+            cachedHits++;
+            continue;
+          }
+          // If recheckFalse is false and already checked false in DB, skip
+          if (
+            !recheckFalse &&
+            ((channel === ChannelType.WHATSAPP && c.hasWhatsApp === false) ||
+              (channel === ChannelType.TELEGRAM && c.hasTelegram === false) ||
+              (channel === ChannelType.MAX && c.hasMax === false))
+          ) {
+            cachedHits++;
+            continue;
+          }
           phonesToQuery.push(c.phone);
         }
       }
@@ -156,6 +190,19 @@ export async function contactRoutes(app: FastifyInstance) {
           errors.push(`Нет подключённого аккаунта для ${channel}`);
           queued[channel] = 0;
           continue;
+        }
+        // Reset previous false status to null while rechecking so UI shows true progress
+        if (recheckFalse) {
+          const resetField =
+            channel === ChannelType.WHATSAPP
+              ? { hasWhatsApp: null }
+              : channel === ChannelType.TELEGRAM
+                ? { hasTelegram: null }
+                : { hasMax: null };
+          await prisma.contact.updateMany({
+            where: { workspaceId, phone: { in: phonesToQuery } },
+            data: resetField,
+          });
         }
         await sendWorkerCommand(channel, {
           type: 'contacts.check',

@@ -139,12 +139,13 @@ async function handleWorkerEvent(evt: WorkerEvent) {
           if (item.externalId) data.maxUserId = item.externalId;
         }
 
-        // Cache check result in Redis for 14 days
+        // Cache positive results for 14 days, negative results only for 24 hours
+        const ttlSec = item.exists ? 60 * 60 * 24 * 14 : 60 * 60 * 24;
         await redis.set(
           `check:${channel}:${phone}`,
           JSON.stringify({ exists: item.exists, externalId: item.externalId, username: item.username }),
           'EX',
-          60 * 60 * 24 * 14
+          ttlSec
         );
 
         const updatedContact = await prisma.contact.updateMany({
