@@ -144,6 +144,8 @@ export async function conversationRoutes(app: FastifyInstance) {
           tgUserId: contact.tgUserId,
           maxUserId: contact.maxUserId,
           body: text,
+          simulateTyping: true,
+          typingStyle: 'quick',
         },
       });
     }
@@ -273,6 +275,8 @@ export async function conversationRoutes(app: FastifyInstance) {
         tgUserId: conversation.contact.tgUserId,
         maxUserId: conversation.contact.maxUserId,
         body: text,
+        simulateTyping: true,
+        typingStyle: 'quick',
         ...(mediaBase64
           ? {
               mediaBase64,

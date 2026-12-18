@@ -3,12 +3,22 @@ import base64
 import json
 import os
 import random
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional
 
 import redis.asyncio as aioredis
 from pymax import ExtraConfig, File, Message, Photo, QrAuthFlow, WebClient
+
+try:
+    from pymax.protocol import Opcode
+
+    OPCODE_PING = int(Opcode.PING)
+    OPCODE_MSG_TYPING = int(Opcode.MSG_TYPING)
+except Exception:
+    OPCODE_PING = 1
+    OPCODE_MSG_TYPING = 65
 
 
 def patch_pymax_models():
@@ -92,6 +102,10 @@ class SessionState:
         self.task = task
         self.my_id: Optional[int] = None
         self.last_incoming: Dict[str, tuple[int, str]] = {}
+        self.phone_to_user_id: Dict[str, int] = {}
+        self.typing_tasks: Dict[int, asyncio.Task] = {}
+        self.typing_payload_mode: str = "with_type"
+        self.last_online_ping: float = 0.0
 
 
 def extract_user_name(user) -> str:
@@ -298,6 +312,10 @@ class MaxManager:
     async def disconnect_session(self, account_id: str):
         state = self.sessions.pop(account_id, None)
         if state:
+            for t in list(state.typing_tasks.values()):
+                if not t.done():
+                    t.cancel()
+            state.typing_tasks.clear()
             try:
                 await state.client.stop()
             except Exception:
@@ -400,6 +418,181 @@ class MaxManager:
         if results:
             await self.publish("contacts.check_result", account_id, workspace_id, {"results": results})
 
+    def _get_my_id(self, state: SessionState) -> Optional[int]:
+        my_id = state.my_id
+        if my_id is None:
+            me = getattr(state.client, "me", None)
+            contact = getattr(me, "contact", None) if me else None
+            my_id = getattr(contact, "id", None) if contact else None
+            state.my_id = my_id
+        return my_id
+
+    async def _resolve_target_chat(
+        self,
+        state: SessionState,
+        max_user_id: Optional[str],
+        phone: str,
+    ) -> tuple[Optional[int], Optional[int]]:
+        target_user_id: Optional[int] = None
+        if max_user_id:
+            try:
+                target_user_id = int(str(max_user_id).strip())
+            except Exception:
+                target_user_id = None
+
+        norm_phone = normalize_max_phone(phone) if phone else ""
+        if target_user_id is None and norm_phone and norm_phone in state.phone_to_user_id:
+            target_user_id = state.phone_to_user_id[norm_phone]
+
+        if target_user_id is None and phone:
+            user = await state.client.search_by_phone(phone)
+            if user and getattr(user, "id", None):
+                target_user_id = int(user.id)
+                if norm_phone:
+                    state.phone_to_user_id[norm_phone] = target_user_id
+
+        if target_user_id is None:
+            return None, None
+
+        if norm_phone:
+            state.phone_to_user_id[norm_phone] = target_user_id
+
+        # Prefer known chat_id from incoming messages if available
+        cached = state.last_incoming.get(str(target_user_id))
+        if cached:
+            return target_user_id, int(cached[0])
+
+        my_id = self._get_my_id(state)
+        if my_id is None:
+            return target_user_id, None
+
+        chat_id = state.client.get_chat_id(my_id, target_user_id)
+        return target_user_id, int(chat_id)
+
+    async def _ensure_online(self, state: SessionState):
+        now = time.monotonic()
+        if now - state.last_online_ping < 25.0:
+            return
+        app = getattr(state.client, "_app", None)
+        if app is None:
+            return
+        try:
+            await app.invoke(OPCODE_PING, {"interactive": True}, timeout=4.0)
+            state.last_online_ping = now
+        except Exception:
+            pass
+
+    async def _mark_last_read(self, state: SessionState, target_user_id: Optional[int]) -> bool:
+        if target_user_id is None:
+            return False
+        key = str(target_user_id)
+        info = state.last_incoming.get(key)
+        if not info:
+            return False
+        chat_id, msg_id = info
+        try:
+            await state.client.read_message(chat_id=chat_id, message_id=int(msg_id))
+            state.last_incoming.pop(key, None)
+            return True
+        except Exception as exc:
+            try:
+                await state.client.read_message(chat_id=chat_id, message_id=msg_id)
+                state.last_incoming.pop(key, None)
+                return True
+            except Exception:
+                print(f"[max-worker] read_message error: {exc}")
+                return False
+
+    async def _send_typing_pulse(
+        self,
+        state: SessionState,
+        chat_id: int,
+        typing_type: str = "TEXT",
+    ) -> bool:
+        app = getattr(state.client, "_app", None)
+        if app is None:
+            return False
+
+        if state.typing_payload_mode == "chat_id_only":
+            payloads = [{"chatId": chat_id}]
+        else:
+            payloads = [{"chatId": chat_id, "type": typing_type}, {"chatId": chat_id}]
+
+        for idx, pl in enumerate(payloads):
+            try:
+                await app.invoke(OPCODE_MSG_TYPING, pl, timeout=4.0)
+                if idx == 1:
+                    state.typing_payload_mode = "chat_id_only"
+                    print("[max-worker] Switched MSG_TYPING payload mode to chat_id_only")
+                return True
+            except Exception as exc:
+                err_s = str(exc).lower()
+                if idx == 0 and len(payloads) > 1 and ("payload" in err_s or "proto" in err_s or "type" in err_s or "invalid" in err_s):
+                    continue
+                print(f"[max-worker] MSG_TYPING error (chat_id={chat_id}): {exc}")
+                return False
+        return False
+
+    def _cancel_typing(self, state: SessionState, chat_id: int):
+        prev = state.typing_tasks.pop(chat_id, None)
+        if prev and not prev.done():
+            prev.cancel()
+
+    async def _run_human_typing(
+        self,
+        state: SessionState,
+        chat_id: int,
+        target_user_id: Optional[int],
+        duration_sec: float,
+        typing_type: str = "TEXT",
+        read_first: bool = True,
+    ):
+        try:
+            if not state.client.is_connected:
+                return
+
+            await self._ensure_online(state)
+            deadline = time.monotonic() + max(0.8, duration_sec)
+
+            # Natural "open chat & read" pause before starting to type
+            if read_first and target_user_id is not None and str(target_user_id) in state.last_incoming:
+                if duration_sec >= 2.8:
+                    await asyncio.sleep(random.uniform(0.6, 1.4))
+                await self._mark_last_read(state, target_user_id)
+                if time.monotonic() < deadline - 0.8:
+                    await asyncio.sleep(random.uniform(0.25, 0.65))
+
+            paused_once = False
+            start_ts = time.monotonic()
+            total_span = max(0.1, deadline - start_ts)
+
+            while time.monotonic() < deadline and state.client.is_connected:
+                await self._send_typing_pulse(state, chat_id, typing_type=typing_type)
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+
+                # MAX typing indicator stays visible ~5-6s; refresh every 3.8-4.8s with jitter
+                step = min(rem, random.uniform(3.8, 4.8))
+
+                # For longer messages, occasionally pause briefly mid-typing like a human thinking
+                elapsed_ratio = (time.monotonic() - start_ts) / total_span
+                if (
+                    not paused_once
+                    and duration_sec >= 9.0
+                    and 0.35 <= elapsed_ratio <= 0.65
+                    and rem > 3.5
+                    and random.random() < 0.35
+                ):
+                    paused_once = True
+                    step = min(rem, step + random.uniform(1.4, 2.4))
+
+                await asyncio.sleep(step)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            print(f"[max-worker] _run_human_typing error: {exc}")
+
     async def send_message(self, cmd: dict):
         account_id = cmd["accountId"]
         workspace_id = cmd["workspaceId"]
@@ -409,6 +602,8 @@ class MaxManager:
         phone = payload.get("phone", "")
         max_user_id = payload.get("maxUserId")
         body = payload.get("body", "")
+        simulate_typing = bool(payload.get("simulateTyping"))
+        typing_style = str(payload.get("typingStyle") or "campaign")
 
         state = self.sessions.get(account_id)
         if not state or not state.client.is_connected:
@@ -426,30 +621,40 @@ class MaxManager:
             return
 
         try:
-            target_user_id: Optional[int] = int(max_user_id) if max_user_id else None
-            if target_user_id is None and phone:
-                user = await state.client.search_by_phone(phone)
-                if not user or not getattr(user, "id", None):
-                    raise ValueError("Пользователь с таким номером не найден в MAX")
-                target_user_id = int(user.id)
-
+            target_user_id, chat_id = await self._resolve_target_chat(state, max_user_id, phone)
             if target_user_id is None:
-                raise ValueError("Не удалось определить пользователя MAX")
-
-            my_id = state.my_id
-            if my_id is None:
-                me = getattr(state.client, "me", None)
-                contact = getattr(me, "contact", None) if me else None
-                my_id = getattr(contact, "id", None) if contact else None
-                state.my_id = my_id
-
-            if my_id is None:
+                raise ValueError("Пользователь с таким номером не найден в MAX")
+            if chat_id is None:
                 raise ValueError("Не удалось получить ID текущего аккаунта MAX")
 
-            chat_id = state.client.get_chat_id(my_id, target_user_id)
+            # Stop any background typing task for this chat before sending
+            self._cancel_typing(state, chat_id)
+
             media_b64 = payload.get("mediaBase64")
             media_name = payload.get("mediaName") or "file"
             media_mime = payload.get("mediaMime") or ""
+
+            if simulate_typing:
+                typing_type = "TEXT"
+                if media_b64:
+                    typing_type = "PHOTO" if media_mime.startswith("image/") else "FILE"
+                if typing_style == "quick":
+                    dur = random.uniform(0.85, 1.55)
+                else:
+                    chars = len(body or "")
+                    dur = max(2.2, min(8.0, chars / random.uniform(11.0, 15.0) + random.uniform(1.3, 2.5)))
+                await self._run_human_typing(
+                    state,
+                    chat_id,
+                    target_user_id,
+                    duration_sec=dur,
+                    typing_type=typing_type,
+                    read_first=True,
+                )
+            else:
+                await self._ensure_online(state)
+                await self._mark_last_read(state, target_user_id)
+
             if media_b64:
                 raw_b64 = media_b64.split(",", 1)[-1]
                 raw_bytes = base64.b64decode(raw_b64)
@@ -664,16 +869,33 @@ class MaxManager:
         account_id = cmd["accountId"]
         payload = cmd.get("payload") or {}
         max_user_id = payload.get("maxUserId")
+        phone = payload.get("phone", "")
+        duration_sec = max(1.0, min(40.0, float(payload.get("durationSec") or 4)))
+        typing_type = str(payload.get("typingType") or "TEXT")
+
         state = self.sessions.get(account_id)
         if not state or not state.client.is_connected:
             return
 
-        if max_user_id and str(max_user_id) in state.last_incoming:
-            chat_id, msg_id = state.last_incoming[str(max_user_id)]
-            try:
-                await state.client.read_message(chat_id=chat_id, message_id=msg_id)
-            except Exception as exc:
-                print(f"[max-worker] read_message error: {exc}")
+        try:
+            target_user_id, chat_id = await self._resolve_target_chat(state, max_user_id, phone)
+            if chat_id is None:
+                return
+
+            self._cancel_typing(state, chat_id)
+            task = asyncio.create_task(
+                self._run_human_typing(
+                    state,
+                    chat_id,
+                    target_user_id,
+                    duration_sec=duration_sec,
+                    typing_type=typing_type,
+                    read_first=True,
+                )
+            )
+            state.typing_tasks[chat_id] = task
+        except Exception as exc:
+            print(f"[max-worker] send_typing error: {exc}")
 
 
 async def main():

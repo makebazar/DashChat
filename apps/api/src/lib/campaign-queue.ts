@@ -188,6 +188,8 @@ export function startCampaignWorker() {
           tgUserId: recipient.contact.tgUserId,
           maxUserId: recipient.contact.maxUserId,
           body: text,
+          simulateTyping: true,
+          typingStyle: 'campaign',
         },
       });
 

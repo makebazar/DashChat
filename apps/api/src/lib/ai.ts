@@ -459,8 +459,10 @@ async function sendAiBubblesWithTyping(
     if (!conv) return;
     if (options?.checkAiEnabled && conv.aiEnabled === false) return;
 
-    // Realistic human typing duration (~5.5 chars/sec, clamped 2..25 sec)
-    const typingSec = Math.round(Math.max(2, Math.min(25, chunk.length / 5.5 + 1.5)));
+    // Realistic human typing duration (~4.8..6.8 chars/sec + reading pause, clamped 2..25 sec)
+    const charsPerSec = 4.8 + Math.random() * 2.0;
+    const basePause = 1.2 + Math.random() * 1.1;
+    const typingSec = Math.round(Math.max(2, Math.min(25, chunk.length / charsPerSec + basePause)));
 
     await sendWorkerCommand(conv.channel, {
       type: 'chat.typing',
