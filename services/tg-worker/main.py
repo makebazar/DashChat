@@ -187,7 +187,7 @@ class TelegramManager:
             print(f"[tg-worker] _emit_incoming_message error: {exc}")
 
     def _attach_incoming_handler(self, state: SessionState):
-        @state.client.on(events.MessageRead(outbox=True))
+        @state.client.on(events.MessageRead(inbox=False))
         async def on_message_read(event):
             try:
                 if not event.is_private:
@@ -418,6 +418,7 @@ class TelegramManager:
                 {"status": "CODE_REQUIRED", "phone": phone},
             )
         except Exception as exc:
+            print(f"[tg-worker] connect_session error ({account_id}): {exc}")
             await self.publish(
                 "session.status",
                 account_id,

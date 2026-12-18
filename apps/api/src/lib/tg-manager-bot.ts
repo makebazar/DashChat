@@ -1,3 +1,6 @@
+import http from 'node:http';
+import https from 'node:https';
+import tls from 'node:tls';
 import { prisma } from './prisma';
 
 function escapeHtml(text: string): string {
@@ -13,14 +16,105 @@ export function getPlatformTgBotToken(): string {
 
 let cachedTgBotInfo: { username: string; firstName: string } | null = null;
 
+function tgPostViaHttpProxy(
+  proxyRaw: string,
+  botToken: string,
+  method: string,
+  payloadStr: string,
+  timeoutMs = 15000
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const proxyUrl = new URL(proxyRaw);
+    const headers: Record<string, string> = { Host: 'api.telegram.org:443' };
+    if (proxyUrl.username || proxyUrl.password) {
+      headers['Proxy-Authorization'] =
+        'Basic ' +
+        Buffer.from(
+          `${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`
+        ).toString('base64');
+    }
+
+    let settled = false;
+    const finish = (err: Error | null, res?: { status: number; body: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(res!);
+    };
+
+    const connectReq = http.request({
+      host: proxyUrl.hostname,
+      port: Number(proxyUrl.port || 8080),
+      method: 'CONNECT',
+      path: 'api.telegram.org:443',
+      headers,
+    });
+
+    const timer = setTimeout(() => {
+      connectReq.destroy();
+      finish(new Error('Telegram proxy timeout'));
+    }, timeoutMs);
+
+    connectReq.on('connect', (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        return finish(new Error(`Proxy CONNECT HTTP ${res.statusCode}`));
+      }
+      const tlsSock = tls.connect({ socket, servername: 'api.telegram.org' });
+      const buf = Buffer.from(payloadStr, 'utf8');
+      const req = https.request(
+        {
+          host: 'api.telegram.org',
+          path: `/bot${botToken}/${method}`,
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': buf.length,
+          },
+          createConnection: () => tlsSock,
+        },
+        (resp) => {
+          let data = '';
+          resp.on('data', (chunk) => {
+            data += chunk;
+          });
+          resp.on('end', () => finish(null, { status: resp.statusCode || 500, body: data }));
+        }
+      );
+      req.on('error', (err) => finish(err));
+      req.write(buf);
+      req.end();
+    });
+
+    connectReq.on('error', (err) => finish(err));
+    connectReq.end();
+  });
+}
+
 async function tgApi(botToken: string, method: string, body?: Record<string, unknown>) {
+  const payloadStr = JSON.stringify(body || {});
+  const proxyRaw = (process.env.TG_BOT_PROXY_URL || '').trim();
+
+  if (proxyRaw && /^https?:\/\//i.test(proxyRaw)) {
+    const res = await tgPostViaHttpProxy(proxyRaw, botToken, method, payloadStr, 15000);
+    let data: { ok?: boolean; result?: unknown; description?: string } = {};
+    try {
+      data = JSON.parse(res.body);
+    } catch {}
+    if (res.status < 200 || res.status >= 300 || !data.ok) {
+      throw new Error(data.description || `Telegram API HTTP ${res.status}`);
+    }
+    return data.result;
+  }
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15000);
   try {
     const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body || {}),
+      body: payloadStr,
       signal: controller.signal,
     });
     const data = (await res.json().catch(() => ({}))) as {
