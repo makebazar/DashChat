@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { ChannelType } from '@prisma/client';
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -10,7 +11,15 @@ import {
   getOrCreateAiSettings,
   resolveEscalationWithAi,
 } from '../lib/ai';
-import { testTelegramManagerBot } from '../lib/tg-manager-bot';
+import {
+  getPlatformTgBotInfo,
+  getPlatformTgBotToken,
+  testTelegramManagerBot,
+} from '../lib/tg-manager-bot';
+import {
+  getPlatformMaxBotInfo,
+  testMaxManagerBot,
+} from '../lib/max-manager-bot';
 import { emitToWorkspace } from '../lib/worker-bridge';
 
 const updateAiSettingsSchema = z.object({
@@ -221,7 +230,7 @@ export async function aiRoutes(app: FastifyInstance) {
     const token =
       body.tgNotifyBotToken && !body.tgNotifyBotToken.includes('...') && body.tgNotifyBotToken !== '•••'
         ? body.tgNotifyBotToken.trim()
-        : saved.tgNotifyBotToken;
+        : saved.tgNotifyBotToken || getPlatformTgBotToken();
     const chatId = body.tgNotifyChatId?.trim() || saved.tgNotifyChatId;
 
     if (!token || !chatId) {
@@ -236,6 +245,138 @@ export async function aiRoutes(app: FastifyInstance) {
         error: err instanceof Error ? err.message : 'Ошибка отправки в Telegram',
       };
     }
+  });
+
+  app.get('/api/ai/notify-bots', { preHandler: requireAuth }, async (request) => {
+    const { workspaceId } = request.auth!;
+    const [saved, tgInfo, maxInfo] = await Promise.all([
+      getOrCreateAiSettings(workspaceId),
+      getPlatformTgBotInfo(),
+      getPlatformMaxBotInfo(),
+    ]);
+    const now = new Date();
+    const activeCode =
+      saved.notifyLinkCode && saved.notifyLinkCodeExpiresAt && saved.notifyLinkCodeExpiresAt > now
+        ? saved.notifyLinkCode
+        : null;
+
+    return {
+      tg: {
+        enabled: tgInfo.enabled || Boolean(saved.tgNotifyBotToken),
+        username: tgInfo.username,
+        linked: Boolean(saved.tgNotifyChatId),
+        chatId: saved.tgNotifyChatId || null,
+        chatTitle: saved.tgNotifyChatTitle || null,
+      },
+      max: {
+        enabled: maxInfo.enabled,
+        username: maxInfo.username,
+        linked: Boolean(saved.maxNotifyChatId),
+        chatId: saved.maxNotifyChatId || null,
+        chatTitle: saved.maxNotifyChatTitle || null,
+      },
+      linkCode: activeCode,
+      linkCodeExpiresAt: activeCode ? saved.notifyLinkCodeExpiresAt?.toISOString() || null : null,
+      tgGroupLink:
+        activeCode && tgInfo.username
+          ? `https://t.me/${tgInfo.username}?startgroup=link_${activeCode}`
+          : null,
+      tgDmLink:
+        activeCode && tgInfo.username
+          ? `https://t.me/${tgInfo.username}?start=link_${activeCode}`
+          : null,
+      maxDmLink:
+        activeCode && maxInfo.username
+          ? `https://max.ru/${maxInfo.username}?start=link_${activeCode}`
+          : null,
+    };
+  });
+
+  app.post('/api/ai/notify-bots/link-code', { preHandler: requireAuth }, async (request) => {
+    const { workspaceId } = request.auth!;
+    const saved = await getOrCreateAiSettings(workspaceId);
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let code = '';
+    const bytes = crypto.randomBytes(6);
+    for (let i = 0; i < 6; i++) {
+      code += alphabet[bytes[i] % alphabet.length];
+    }
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+
+    await prisma.aiSettings.update({
+      where: { id: saved.id },
+      data: {
+        notifyLinkCode: code,
+        notifyLinkCodeExpiresAt: expiresAt,
+      },
+    });
+
+    const [tgInfo, maxInfo] = await Promise.all([
+      getPlatformTgBotInfo(),
+      getPlatformMaxBotInfo(),
+    ]);
+
+    return {
+      code,
+      expiresAt: expiresAt.toISOString(),
+      tgUsername: tgInfo.username || null,
+      maxUsername: maxInfo.username || null,
+      tgGroupLink: tgInfo.username
+        ? `https://t.me/${tgInfo.username}?startgroup=link_${code}`
+        : null,
+      tgDmLink: tgInfo.username ? `https://t.me/${tgInfo.username}?start=link_${code}` : null,
+      maxDmLink: maxInfo.username
+        ? `https://max.ru/${maxInfo.username}?start=link_${code}`
+        : null,
+    };
+  });
+
+  app.post('/api/ai/notify-bots/test', { preHandler: requireAuth }, async (request) => {
+    const { workspaceId } = request.auth!;
+    const body = (request.body as { channel?: 'TELEGRAM' | 'MAX' }) || {};
+    const channel = body.channel === 'MAX' ? 'MAX' : 'TELEGRAM';
+    const saved = await getOrCreateAiSettings(workspaceId);
+
+    try {
+      if (channel === 'MAX') {
+        if (!saved.maxNotifyChatId) {
+          return { ok: false, error: 'MAX-чат не привязан' };
+        }
+        await testMaxManagerBot(saved.maxNotifyChatId);
+        return { ok: true };
+      } else {
+        if (!saved.tgNotifyChatId) {
+          return { ok: false, error: 'Telegram-чат не привязан' };
+        }
+        const token = saved.tgNotifyBotToken || getPlatformTgBotToken();
+        if (!token) {
+          return { ok: false, error: 'Токен Telegram-бота не настроен' };
+        }
+        await testTelegramManagerBot(token, saved.tgNotifyChatId);
+        return { ok: true };
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Ошибка отправки тестового сообщения',
+      };
+    }
+  });
+
+  app.post('/api/ai/notify-bots/unlink', { preHandler: requireAuth }, async (request) => {
+    const { workspaceId } = request.auth!;
+    const body = (request.body as { channel?: 'TELEGRAM' | 'MAX' }) || {};
+    const channel = body.channel === 'MAX' ? 'MAX' : 'TELEGRAM';
+    const saved = await getOrCreateAiSettings(workspaceId);
+
+    await prisma.aiSettings.update({
+      where: { id: saved.id },
+      data:
+        channel === 'MAX'
+          ? { maxNotifyChatId: null, maxNotifyChatTitle: null }
+          : { tgNotifyChatId: null, tgNotifyChatTitle: null },
+    });
+    return { ok: true };
   });
 
   app.post('/api/ai/test-connection', { preHandler: requireAuth }, async (request) => {

@@ -7,6 +7,12 @@ function escapeHtml(text: string): string {
     .replace(/>/g, '&gt;');
 }
 
+export function getPlatformTgBotToken(): string {
+  return (process.env.TG_ESCALATION_BOT_TOKEN || '').trim();
+}
+
+let cachedTgBotInfo: { username: string; firstName: string } | null = null;
+
 async function tgApi(botToken: string, method: string, body?: Record<string, unknown>) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15000);
@@ -31,14 +37,44 @@ async function tgApi(botToken: string, method: string, body?: Record<string, unk
   }
 }
 
+export async function getPlatformTgBotInfo(): Promise<{
+  enabled: boolean;
+  username: string;
+  firstName: string;
+}> {
+  const token = getPlatformTgBotToken();
+  if (!token) {
+    return { enabled: false, username: '', firstName: '' };
+  }
+  if (cachedTgBotInfo) {
+    return { enabled: true, ...cachedTgBotInfo };
+  }
+  const envUsername = (process.env.TG_ESCALATION_BOT_USERNAME || '').trim().replace(/^@/, '');
+  try {
+    const me = (await tgApi(token, 'getMe')) as { username?: string; first_name?: string };
+    cachedTgBotInfo = {
+      username: me?.username || envUsername,
+      firstName: me?.first_name || 'DashChat',
+    };
+    return { enabled: true, ...cachedTgBotInfo };
+  } catch (err) {
+    console.error('[tg-manager-bot] getMe failed:', err instanceof Error ? err.message : err);
+    return { enabled: true, username: envUsername, firstName: 'DashChat' };
+  }
+}
+
 export async function testTelegramManagerBot(botToken: string, chatId: string) {
-  const result = (await tgApi(botToken.trim(), 'sendMessage', {
+  const resolvedToken = (botToken || '').trim() || getPlatformTgBotToken();
+  if (!resolvedToken) {
+    throw new Error('Токен Telegram-бота не задан');
+  }
+  const result = (await tgApi(resolvedToken, 'sendMessage', {
     chat_id: chatId.trim(),
     parse_mode: 'HTML',
     text:
       '✅ <b>DashChat AI подключён!</b>\n' +
       'Сюда будут приходить запросы на уточнение от AI-ассистента.\n' +
-      'Просто ответьте (<i>Reply</i>) на сообщение бота — и AI сразу напишет клиенту.',
+      'Просто ответьте (<i>Reply</i>) на сообщение бота — и AI сразу напишет гостю.',
   })) as { message_id?: number };
   return { ok: true, messageId: result?.message_id };
 }
@@ -54,7 +90,7 @@ export async function notifyManagerTelegramEscalation(params: {
   questionForManager: string;
   aiMemory?: string[];
 }) {
-  const token = params.botToken?.trim();
+  const token = (params.botToken || '').trim() || getPlatformTgBotToken();
   const chatId = params.chatId?.trim();
   if (!token || !chatId) return;
 
@@ -69,11 +105,11 @@ export async function notifyManagerTelegramEscalation(params: {
 
   const text =
     `🔔 <b>Уточнение от AI-ассистента</b>\n` +
-    `👤 <b>Клиент:</b> ${clientLabel} [${escapeHtml(params.channel)}]` +
+    `👤 <b>Гость:</b> ${clientLabel} [${escapeHtml(params.channel)}]` +
     memoryBlock +
-    `\n\n💬 <b>Клиент написал:</b>\n«${escapeHtml(params.clientMessage.slice(0, 500))}»` +
-    `\n\n❓ <b>Вопрос AI менеджеру:</b>\n<b>${escapeHtml(params.questionForManager)}</b>` +
-    `\n\n<i>↩️ Ответьте (Reply) на это сообщение, и AI сама красиво ответит клиенту!</i>`;
+    `\n\n💬 <b>Гость написал:</b>\n«${escapeHtml(params.clientMessage.slice(0, 500))}»` +
+    `\n\n❓ <b>Вопрос AI админу:</b>\n<b>${escapeHtml(params.questionForManager)}</b>` +
+    `\n\n<i>↩️ Ответьте (Reply) на это сообщение, и AI сама красиво напишет гостю!</i>`;
 
   try {
     const sent = (await tgApi(token, 'sendMessage', {
@@ -93,12 +129,29 @@ export async function notifyManagerTelegramEscalation(params: {
   }
 }
 
+function extractLinkCodeFromText(text: string): string | null {
+  const trimmed = text.trim();
+  // Matches: /link CODE, /link@bot CODE, /start link_CODE, /start@bot link_CODE, /start CODE
+  const m =
+    trimmed.match(/^\/link(?:@[A-Za-z0-9_]+)?\s+([A-Za-z0-9]{4,16})/i) ||
+    trimmed.match(/^\/start(?:@[A-Za-z0-9_]+)?\s+(?:link_)?([A-Za-z0-9]{4,16})/i);
+  return m ? m[1].toUpperCase() : null;
+}
+
 const botOffsets = new Map<string, number>();
 
 export function startTelegramManagerBotPoller(
-  onResolveEscalation: (workspaceId: string, escalationId: string, managerAnswer: string) => Promise<{ aiFinalReply?: string | null }>
+  onResolveEscalation: (
+    workspaceId: string,
+    escalationId: string,
+    managerAnswer: string
+  ) => Promise<{ aiFinalReply?: string | null }>
 ) {
   let polling = false;
+  const platformToken = getPlatformTgBotToken();
+  if (platformToken) {
+    getPlatformTgBotInfo().catch(() => {});
+  }
 
   const tick = async () => {
     if (polling) return;
@@ -106,7 +159,6 @@ export function startTelegramManagerBotPoller(
     try {
       const configured = await prisma.aiSettings.findMany({
         where: {
-          tgNotifyBotToken: { not: null },
           tgNotifyChatId: { not: null },
         },
         select: {
@@ -118,8 +170,12 @@ export function startTelegramManagerBotPoller(
 
       // Group workspaces by botToken so we never poll the same token twice concurrently
       const byToken = new Map<string, Array<{ workspaceId: string; chatId: string }>>();
+      if (platformToken) {
+        byToken.set(platformToken, []);
+      }
+
       for (const row of configured) {
-        const token = row.tgNotifyBotToken?.trim();
+        const token = row.tgNotifyBotToken?.trim() || platformToken;
         const chatId = row.tgNotifyChatId?.trim();
         if (!token || !chatId) continue;
         const list = byToken.get(token) || [];
@@ -133,13 +189,14 @@ export function startTelegramManagerBotPoller(
           const updates = (await tgApi(token, 'getUpdates', {
             offset,
             timeout: 0,
-            limit: 20,
+            limit: 30,
             allowed_updates: ['message'],
           })) as Array<{
             update_id: number;
             message?: {
               message_id: number;
-              chat?: { id: number };
+              chat?: { id: number; type?: string; title?: string; first_name?: string; last_name?: string; username?: string };
+              from?: { first_name?: string; last_name?: string; username?: string };
               text?: string;
               reply_to_message?: { message_id: number };
             };
@@ -152,10 +209,61 @@ export function startTelegramManagerBotPoller(
             if (upd.update_id >= maxId) maxId = upd.update_id + 1;
 
             const msg = upd.message;
-            const replyToId = msg?.reply_to_message?.message_id;
-            const answerText = msg?.text?.trim();
+            const text = msg?.text?.trim() || '';
             const chatId = msg?.chat?.id ? String(msg.chat.id) : '';
-            if (!replyToId || !answerText || !chatId) continue;
+            if (!text || !chatId) continue;
+
+            // 1. Check for one-time club linking command (/link CODE or /start link_CODE)
+            const linkCode = extractLinkCodeFromText(text);
+            if (linkCode) {
+              const now = new Date();
+              const matched = await prisma.aiSettings.findFirst({
+                where: {
+                  notifyLinkCode: linkCode,
+                  notifyLinkCodeExpiresAt: { gt: now },
+                },
+                include: { workspace: { select: { name: true } } },
+              });
+
+              if (!matched) {
+                await tgApi(token, 'sendMessage', {
+                  chat_id: chatId,
+                  reply_to_message_id: msg?.message_id,
+                  text: '❌ Код привязки не найден или истёк. Сгенерируйте новый код в DashAdmin → Маркетинг → Настройки AI.',
+                }).catch(() => {});
+                continue;
+              }
+
+              const chatTitle =
+                msg?.chat?.title ||
+                [msg?.chat?.first_name, msg?.chat?.last_name].filter(Boolean).join(' ') ||
+                (msg?.chat?.username ? `@${msg.chat.username}` : `Chat ${chatId}`);
+
+              await prisma.aiSettings.update({
+                where: { id: matched.id },
+                data: {
+                  tgNotifyChatId: chatId,
+                  tgNotifyChatTitle: chatTitle,
+                  ...(token === platformToken ? { tgNotifyBotToken: null } : {}),
+                },
+              });
+
+              const clubTitle = matched.companyName || matched.workspace.name || 'клуба';
+              await tgApi(token, 'sendMessage', {
+                chat_id: chatId,
+                reply_to_message_id: msg?.message_id,
+                parse_mode: 'HTML',
+                text:
+                  `✅ <b>Чат привязан к клубу «${escapeHtml(clubTitle)}»!</b>\n\n` +
+                  `Сюда будут приходить уточнения от AI-ассистента (свободные ПК, бронь и т.д.).\n` +
+                  `Просто ответьте (<i>Reply</i>) на вопрос бота — и AI сразу напишет гостю.`,
+              }).catch(() => {});
+              continue;
+            }
+
+            // 2. Check for Reply to an escalation message
+            const replyToId = msg?.reply_to_message?.message_id;
+            if (!replyToId) continue;
 
             const matchingWorkspaces = entries
               .filter((e) => e.chatId === chatId)
@@ -175,21 +283,21 @@ export function startTelegramManagerBotPoller(
               const resolved = await onResolveEscalation(
                 escalation.workspaceId,
                 escalation.id,
-                answerText
+                text
               );
               await tgApi(token, 'sendMessage', {
                 chat_id: chatId,
-                reply_to_message_id: msg.message_id,
+                reply_to_message_id: msg?.message_id,
                 parse_mode: 'HTML',
-                text: `✅ <b>Принято!</b> AI отправляет клиенту:\n\n<i>${escapeHtml(
+                text: `✅ <b>Принято!</b> AI отправляет гостю:\n\n<i>${escapeHtml(
                   (resolved.aiFinalReply || '').slice(0, 800)
                 )}</i>`,
               });
             } catch (err) {
               await tgApi(token, 'sendMessage', {
                 chat_id: chatId,
-                reply_to_message_id: msg.message_id,
-                text: `⚠️ Не удалось отправить ответ клиенту: ${
+                reply_to_message_id: msg?.message_id,
+                text: `⚠️ Не удалось отправить ответ гостю: ${
                   err instanceof Error ? err.message : 'ошибка'
                 }`,
               }).catch(() => {});
@@ -198,7 +306,6 @@ export function startTelegramManagerBotPoller(
 
           botOffsets.set(token, maxId);
         } catch (err) {
-          // Avoid log spam if token is invalid
           console.error('[tg-manager-bot] Poll error:', err instanceof Error ? err.message : err);
         }
       }

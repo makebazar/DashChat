@@ -5,6 +5,7 @@ import { prisma } from './prisma';
 import { getUploadFilePath } from './uploads';
 import { emitToWorkspace, sendWorkerCommand } from './worker-bridge';
 import { notifyManagerTelegramEscalation } from './tg-manager-bot';
+import { notifyManagerMaxEscalation } from './max-manager-bot';
 import { extractFirstName } from './phone';
 import { redis } from './redis';
 
@@ -883,7 +884,7 @@ async function processBufferedIncomingMessage(
     });
     emitToWorkspace(workspaceId, 'escalation:new', escalation);
 
-    // Notify manager in Telegram if configured
+    // Notify manager in Telegram and/or MAX if configured
     notifyManagerTelegramEscalation({
       botToken: settings.tgNotifyBotToken,
       chatId: settings.tgNotifyChatId,
@@ -895,6 +896,17 @@ async function processBufferedIncomingMessage(
       questionForManager: parsed.questionForManager,
       aiMemory: freshConv.contact.aiMemory,
     }).catch((err) => console.error('[ai] TG notify error:', err));
+
+    notifyManagerMaxEscalation({
+      chatId: settings.maxNotifyChatId,
+      escalationId: escalation.id,
+      contactName: freshConv.contact.name,
+      contactPhone: freshConv.contact.phone,
+      channel: freshConv.channel,
+      clientMessage: combinedIncomingText,
+      questionForManager: parsed.questionForManager,
+      aiMemory: freshConv.contact.aiMemory,
+    }).catch((err) => console.error('[ai] MAX notify error:', err));
   }
 
   if (!replyText) {

@@ -117,6 +117,11 @@ model AiSettings {
   escalationClientPhrase String        @default("Секунду, уточню информацию и сразу вернусь к вам!")
   tgNotifyBotToken       String?
   tgNotifyChatId         String?
+  tgNotifyChatTitle      String?
+  maxNotifyChatId        String?
+  maxNotifyChatTitle     String?
+  notifyLinkCode         String?
+  notifyLinkCodeExpiresAt DateTime?
   memoryEnabled          Boolean       @default(true)
   memoryInstructions     String        @default("Запоминай: имя клиента, марку и модель авто (или товар), интересующую услугу, желаемую дату/время записи, бюджет, город и любые важные договорённости.")
   autoTagsEnabled        Boolean       @default(true)
@@ -146,6 +151,7 @@ model AiEscalation {
   managerAnswer      String?
   aiFinalReply       String?
   tgMessageId        String?
+  maxMessageId       String?
   createdAt          DateTime  @default(now())
   answeredAt         DateTime?
 
