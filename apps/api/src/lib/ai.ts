@@ -268,14 +268,24 @@ export function buildSystemPrompt(
         ? `Имя гостя НЕ определено (в профиле указано «${contact.name}» — это может быть фамилия, ФИО или ник; НИКОГДА не обращайся к гостю по фамилии или нику! Обращайся нейтрально, а при бронировании можешь естественно уточнить, как к нему обращаться).`
         : `Имя гостя неизвестно (обращайся нейтрально; при бронировании можешь вежливо уточнить имя).`;
 
+    const hasClubCrm = Boolean(contact.notes && contact.notes.includes('[Клубная CRM]'));
     const info = [
       nameLine,
       contact.phone ? `Телефон: ${contact.phone}` : null,
       contact.tags && contact.tags.length > 0 ? `Теги: ${contact.tags.join(', ')}` : null,
-      contact.notes ? `Заметки администратора: ${contact.notes}` : null,
+      contact.notes
+        ? hasClubCrm
+          ? `Профиль гостя из CRM клуба: ${contact.notes}`
+          : `Заметки администратора: ${contact.notes}`
+        : null,
     ].filter(Boolean);
     if (info.length > 0) {
       parts.push(`\nДанные о текущем госте:\n${info.join('\n')}`);
+    }
+    if (hasClubCrm) {
+      parts.push(
+        `\nКак использовать профиль гостя из CRM:\n- Опирайся на любимые зоны, ПК, привычное время и тариф — можешь ненавязчиво предложить его любимую зону/ПК при брони или подсказать, что у него есть бонусы на счёте (если речь зашла об оплате/скидке).\n- НИКОГДА не цитируй сухие цифры CRM (LTV, точное количество визитов/часов, траты в баре) и не говори «у нас в базе написано» — общайся естественно, как админ, который просто хорошо помнит постоянного гостя.`
+      );
     }
     if (contact.aiMemory && contact.aiMemory.length > 0) {
       parts.push(
