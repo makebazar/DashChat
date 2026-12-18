@@ -62,12 +62,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     sock.on('message:new', onMessageNew);
     sock.on('escalation:new', onEscChange);
     sock.on('escalation:updated', onEscChange);
+    sock.on('escalation:deleted', onEscChange);
     return () => {
       sock.off('connect', onConnect);
       sock.off('disconnect', onDisconnect);
       sock.off('message:new', onMessageNew);
       sock.off('escalation:new', onEscChange);
       sock.off('escalation:updated', onEscChange);
+      sock.off('escalation:deleted', onEscChange);
     };
   }, [router, pathname]);
 

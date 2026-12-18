@@ -11,6 +11,7 @@ import {
   resolveEscalationWithAi,
 } from '../lib/ai';
 import { testTelegramManagerBot } from '../lib/tg-manager-bot';
+import { emitToWorkspace } from '../lib/worker-bridge';
 
 const updateAiSettingsSchema = z.object({
   provider: z.string().max(64).optional(),
@@ -348,7 +349,26 @@ export async function aiRoutes(app: FastifyInstance) {
     const updated = await prisma.aiEscalation.update({
       where: { id: existing.id },
       data: { status: 'DISMISSED', answeredAt: new Date() },
+      include: {
+        conversation: {
+          include: {
+            contact: true,
+            account: { select: { id: true, label: true, channel: true } },
+          },
+        },
+      },
     });
+    emitToWorkspace(workspaceId, 'escalation:updated', updated);
     return updated;
+  });
+
+  app.delete('/api/ai/escalations/:id', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const { id } = request.params as { id: string };
+    const existing = await prisma.aiEscalation.findFirst({ where: { id, workspaceId } });
+    if (!existing) return reply.status(404).send({ error: 'Запрос не найден' });
+    await prisma.aiEscalation.delete({ where: { id: existing.id } });
+    emitToWorkspace(workspaceId, 'escalation:deleted', { id: existing.id });
+    return { ok: true, id: existing.id };
   });
 }

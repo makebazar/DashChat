@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { BellRing, Send, CheckCircle2, X, Loader2, Sparkles } from 'lucide-react';
+import { BellRing, Send, CheckCircle2, Trash2, Loader2, Sparkles } from 'lucide-react';
 import { AppShell } from '@/components/AppShell';
 import { apiFetch, getSocket } from '@/lib/api';
 
@@ -27,6 +27,7 @@ export default function EscalationsPage() {
   const [filter, setFilter] = useState<'PENDING' | 'ANSWERED' | 'ALL'>('PENDING');
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [sendingId, setSendingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const load = async () => {
     const qs = filter !== 'ALL' ? `?status=${filter}` : '';
@@ -51,11 +52,16 @@ export default function EscalationsPage() {
           : prev.map((i) => (i.id === esc.id ? esc : i))
       );
     };
+    const onDeleted = ({ id }: { id: string }) => {
+      setItems((prev) => prev.filter((i) => i.id !== id));
+    };
     sock.on('escalation:new', onNew);
     sock.on('escalation:updated', onUpdated);
+    sock.on('escalation:deleted', onDeleted);
     return () => {
       sock.off('escalation:new', onNew);
       sock.off('escalation:updated', onUpdated);
+      sock.off('escalation:deleted', onDeleted);
     };
   }, [filter]);
 
@@ -81,9 +87,17 @@ export default function EscalationsPage() {
     }
   };
 
-  const handleDismiss = async (id: string) => {
-    await apiFetch(`/api/ai/escalations/${id}/dismiss`, { method: 'POST' });
-    setItems((prev) => prev.filter((i) => i.id !== id));
+  const handleDelete = async (id: string) => {
+    if (deletingId) return;
+    setDeletingId(id);
+    try {
+      await apiFetch(`/api/ai/escalations/${id}`, { method: 'DELETE' });
+      setItems((prev) => prev.filter((i) => i.id !== id));
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Ошибка удаления уточнения');
+    } finally {
+      setDeletingId(null);
+    }
   };
 
   return (
@@ -168,15 +182,18 @@ export default function EscalationsPage() {
                         minute: '2-digit',
                       })}
                     </span>
-                    {esc.status === 'PENDING' && (
-                      <button
-                        onClick={() => handleDismiss(esc.id)}
-                        title="Закрыть без ответа AI"
-                        className="rounded-lg p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
-                      >
-                        <X className="h-4 w-4" />
-                      </button>
-                    )}
+                    <button
+                      onClick={() => handleDelete(esc.id)}
+                      disabled={deletingId === esc.id}
+                      title="Удалить уточнение"
+                      className="rounded-lg p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400 disabled:opacity-50"
+                    >
+                      {deletingId === esc.id ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-4 w-4" />
+                      )}
+                    </button>
                   </div>
                 </div>
 
@@ -223,6 +240,10 @@ export default function EscalationsPage() {
                       )}
                       Передать AI → клиенту
                     </button>
+                  </div>
+                ) : esc.status === 'DISMISSED' ? (
+                  <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-3 text-xs text-slate-400">
+                    Закрыто без ответа AI
                   </div>
                 ) : (
                   <div className="space-y-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-3 text-xs">
