@@ -1,10 +1,14 @@
-import { CampaignStatus, ChannelType } from '@prisma/client';
+import { AccountStatus, CampaignStatus, ChannelType, MessageDirection, MessageStatus } from '@prisma/client';
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma';
 import { requireAuth } from '../lib/auth';
-import { scheduleNextCampaignStep } from '../lib/campaign-queue';
-import { emitToWorkspace } from '../lib/worker-bridge';
+import {
+  getCampaignSafetyOptions,
+  saveCampaignSafetyOptions,
+  scheduleNextCampaignStep,
+} from '../lib/campaign-queue';
+import { emitToWorkspace, sendWorkerCommand } from '../lib/worker-bridge';
 
 import { normalizePhone } from '../lib/phone';
 
@@ -14,8 +18,14 @@ const createCampaignSchema = z.object({
   useAiRewrite: z.boolean().optional().default(false),
   aiRewritePrompt: z.string().max(2000).optional(),
   channelPriority: z.array(z.nativeEnum(ChannelType)).min(1).default([ChannelType.TELEGRAM, ChannelType.WHATSAPP]),
-  delayMinSec: z.number().int().min(1).max(3600).default(15),
-  delayMaxSec: z.number().int().min(1).max(3600).default(45),
+  delayMinSec: z.number().int().min(5).max(3600).default(45),
+  delayMaxSec: z.number().int().min(5).max(3600).default(90),
+  quietHoursEnabled: z.boolean().optional().default(true),
+  sendWindowStart: z.number().int().min(0).max(23).optional().default(10),
+  sendWindowEnd: z.number().int().min(1).max(24).optional().default(22),
+  maxPerHour: z.number().int().min(5).max(120).optional().default(25),
+  breakEvery: z.number().int().min(0).max(100).optional().default(15),
+  scheduledAt: z.string().nullable().optional(),
   contactIds: z.array(z.string()).optional(),
   tag: z.string().optional(),
   recipients: z
@@ -53,6 +63,12 @@ export async function campaignRoutes(app: FastifyInstance) {
       channelPriority,
       delayMinSec,
       delayMaxSec,
+      quietHoursEnabled,
+      sendWindowStart,
+      sendWindowEnd,
+      maxPerHour,
+      breakEvery,
+      scheduledAt,
       contactIds,
       tag,
       recipients,
@@ -119,7 +135,115 @@ export async function campaignRoutes(app: FastifyInstance) {
       },
     });
 
+    await saveCampaignSafetyOptions(campaign.id, {
+      quietHoursEnabled,
+      sendWindowStart,
+      sendWindowEnd,
+      maxPerHour,
+      breakEvery,
+      scheduledAt: scheduledAt || null,
+    });
+
     return reply.status(201).send(campaign);
+  });
+
+  app.post('/api/campaigns/test-send', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const body = (request.body as {
+      phone?: string;
+      text?: string;
+      channelPriority?: ChannelType[];
+    }) || {};
+    const phone = normalizePhone(body.phone || '');
+    const text = (body.text || '').trim();
+    if (!phone || !text) {
+      return reply.status(400).send({ ok: false, error: 'Укажите номер телефона и текст сообщения' });
+    }
+
+    const priority: ChannelType[] =
+      Array.isArray(body.channelPriority) && body.channelPriority.length > 0
+        ? body.channelPriority
+        : [ChannelType.TELEGRAM, ChannelType.WHATSAPP, ChannelType.MAX];
+
+    const connected = await prisma.channelAccount.findMany({
+      where: { workspaceId, status: AccountStatus.CONNECTED, channel: { in: priority } },
+      orderBy: { sentToday: 'asc' },
+    });
+
+    let chosen: (typeof connected)[number] | null = null;
+    for (const ch of priority) {
+      const found = connected.find((a) => a.channel === ch);
+      if (found) {
+        chosen = found;
+        break;
+      }
+    }
+    if (!chosen) {
+      return reply.status(400).send({
+        ok: false,
+        error: 'Нет подключённых аккаунтов в выбранных каналах',
+      });
+    }
+
+    const contact = await prisma.contact.upsert({
+      where: { workspaceId_phone: { workspaceId, phone } },
+      create: { workspaceId, phone, name: 'Тест рассылки' },
+      update: {},
+    });
+
+    const now = new Date();
+    const conversation = await prisma.conversation.upsert({
+      where: {
+        workspaceId_contactId_channel_accountId: {
+          workspaceId,
+          contactId: contact.id,
+          channel: chosen.channel,
+          accountId: chosen.id,
+        },
+      },
+      create: {
+        workspaceId,
+        contactId: contact.id,
+        accountId: chosen.id,
+        channel: chosen.channel,
+        lastMessage: text.slice(0, 200),
+        lastMessageAt: now,
+        lastOutgoingAt: now,
+      },
+      update: {
+        lastMessage: text.slice(0, 200),
+        lastMessageAt: now,
+        lastOutgoingAt: now,
+      },
+    });
+
+    const message = await prisma.message.create({
+      data: {
+        conversationId: conversation.id,
+        accountId: chosen.id,
+        direction: MessageDirection.OUTGOING,
+        body: text,
+        status: MessageStatus.PENDING,
+      },
+    });
+
+    await sendWorkerCommand(chosen.channel, {
+      type: 'message.send',
+      accountId: chosen.id,
+      workspaceId,
+      payload: {
+        messageId: message.id,
+        phone: contact.phone,
+        waJid: contact.waJid,
+        tgUserId: contact.tgUserId,
+        maxUserId: contact.maxUserId,
+        body: text,
+        simulateTyping: true,
+        typingStyle: 'campaign',
+      },
+    });
+
+    return { ok: true, channel: chosen.channel, accountLabel: chosen.label, phone };
   });
 
   app.post('/api/campaigns/:id/start', { preHandler: requireAuth }, async (request, reply) => {
@@ -134,8 +258,17 @@ export async function campaignRoutes(app: FastifyInstance) {
       data: { status: CampaignStatus.RUNNING },
     });
 
+    const safety = await getCampaignSafetyOptions(campaign.id);
+    let initialDelayMs = 0;
+    if (safety.scheduledAt) {
+      const targetMs = new Date(safety.scheduledAt).getTime();
+      if (Number.isFinite(targetMs) && targetMs > Date.now()) {
+        initialDelayMs = targetMs - Date.now();
+      }
+    }
+
     emitToWorkspace(workspaceId, 'campaign:updated', updated);
-    await scheduleNextCampaignStep(campaign.id, workspaceId, 0);
+    await scheduleNextCampaignStep(campaign.id, workspaceId, initialDelayMs);
 
     return updated;
   });

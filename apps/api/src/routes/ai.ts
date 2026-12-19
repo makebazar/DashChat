@@ -8,7 +8,9 @@ import {
   buildSystemPrompt,
   callLlm,
   ChatMessage,
+  generateCampaignVariants,
   getOrCreateAiSettings,
+  previewCampaignRewrites,
   resolveEscalationWithAi,
 } from '../lib/ai';
 import {
@@ -614,5 +616,46 @@ export async function aiRoutes(app: FastifyInstance) {
     await prisma.aiEscalation.delete({ where: { id: existing.id } });
     emitToWorkspace(workspaceId, 'escalation:deleted', { id: existing.id });
     return { ok: true, id: existing.id };
+  });
+
+  app.post('/api/ai/generate-campaign', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const body = (request.body as {
+      goal?: string;
+      idea?: string;
+      tone?: 'gamer' | 'friendly_vy' | 'short';
+      segmentLabel?: string;
+      promoCode?: string;
+    }) || {};
+    try {
+      const result = await generateCampaignVariants(workspaceId, body);
+      return { ok: true, ...result };
+    } catch (err) {
+      return reply.status(400).send({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Не удалось сгенерировать варианты рассылки',
+      });
+    }
+  });
+
+  app.post('/api/ai/preview-rewrite', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const body = (request.body as {
+      samples?: Array<{ name?: string; phone?: string; renderedText: string }>;
+      customPrompt?: string;
+    }) || {};
+    const samples = Array.isArray(body.samples) ? body.samples : [];
+    if (samples.length === 0) {
+      return reply.status(400).send({ ok: false, error: 'Нет примеров для перефразирования' });
+    }
+    try {
+      const previews = await previewCampaignRewrites(workspaceId, samples, body.customPrompt);
+      return { ok: true, previews };
+    } catch (err) {
+      return reply.status(400).send({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Не удалось выполнить AI-перефразирование',
+      });
+    }
   });
 }

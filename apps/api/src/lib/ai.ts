@@ -536,6 +536,32 @@ export async function generateConversationReply(
     }
   }
 
+  // Broadcast context: if we recently sent this guest a campaign message (last 7 days),
+  // remind the AI of the exact offer/promo so it answers smoothly when the guest replies.
+  try {
+    const sevenDaysAgo = new Date(Date.now() - 7 * 86_400_000);
+    const recentRec = await prisma.campaignRecipient.findFirst({
+      where: {
+        contactId: conversation.contact.id,
+        status: { in: ['SENT', 'QUEUED'] },
+        updatedAt: { gte: sevenDaysAgo },
+      },
+      orderBy: { updatedAt: 'desc' },
+      include: { campaign: { select: { name: true, template: true } } },
+    });
+    if (recentRec?.campaign) {
+      const sentBody = (recentRec.customText || recentRec.campaign.template || '').trim().slice(0, 400);
+      if (sentBody) {
+        systemContent +=
+          `\n\nКОНТЕКСТ ПОСЛЕДНЕЙ РАССЫЛКИ ЭТОМУ ГОСТЮ (кампания «${recentRec.campaign.name}»):\n` +
+          `Мы недавно отправили гостю это сообщение: «${sentBody}».\n` +
+          `Если гость отвечает на это предложение или спрашивает про промокод/бонус — продолжай диалог в этом же контексте и подтверждай условия из текста рассылки.`;
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
   if (options?.managerNote) {
     systemContent += `\n\nВАЖНОЕ УТОЧНЕНИЕ ОТ АДМИНИСТРАТОРА КЛУБА В ЗАЛЕ (только что получил(а) эту информацию, теперь красиво и естественно вернись к гостю с этим ответом, НИКОГДА не пиши тег [ESCALATE] и НЕ называй админа «мастером»):\n${options.managerNote}\nСТРОГО: в этом сообщении ты НЕ отправляешь новый запрос админу — поэтому НЕ пиши «сейчас уточню другие машины/места». Если место занято, просто сообщи об этом и спроси гостя, какой другой вариант или время ему подобрать.`;
   }
@@ -1323,3 +1349,121 @@ export function startAiFollowUpWorker() {
   }, 60_000);
   console.log('[ai] Auto follow-up worker started');
 }
+
+export interface CampaignVariant {
+  title: string;
+  styleHint: string;
+  text: string;
+}
+
+/**
+ * Generates 3 natural, anti-spam Russian campaign text variants tailored to the club's
+ * knowledgeBase (prices/zones), segment, goal, idea, tone, and promo code.
+ */
+export async function generateCampaignVariants(
+  workspaceId: string,
+  input: {
+    goal?: string;
+    idea?: string;
+    tone?: 'gamer' | 'friendly_vy' | 'short';
+    segmentLabel?: string;
+    promoCode?: string;
+  }
+): Promise<{ variants: CampaignVariant[]; model: string }> {
+  const settings = await getOrCreateAiSettings(workspaceId);
+  if (!settings.apiKey?.trim()) {
+    throw new Error('Сначала настройте и сохраните API-ключ AI-ассистента во вкладке «Настройки → AI-ассистент»');
+  }
+
+  const toneMap: Record<string, string> = {
+    gamer: 'Свойский геймерский на «ты», живой язык админа компьютерного клуба, без официоза и штампов.',
+    friendly_vy: 'Дружелюбный, тёплый и вежливый на «Вы», без канцеляризмов.',
+    short: 'Максимально короткий и конкретный (1–2 предложения), сразу суть и вопрос в конце.',
+  };
+
+  const kbSnippet = (settings.knowledgeBase || '').trim().slice(0, 3500);
+  const sysPrompt =
+    `Ты — опытный маркетолог и администратор компьютерного клуба${settings.companyName ? ` «${settings.companyName}»` : ''}.\n` +
+    `Твоя задача — написать 3 разных, живых, антиспам-безопасных варианта сообщения для рассылки в WhatsApp / Telegram / MAX.\n\n` +
+    `СТРОГИЕ ПРАВИЛА ПРОТИВ СПАМ-БАНА:\n` +
+    `- Пиши как живой человек в личке, коротко (2–4 предложения, до 350 символов).\n` +
+    `- НИКАКОГО КАПСА, восклицательных знаков пачками (!!!), рекламных штампов («УСПЕЙТЕ ТОЛЬКО СЕГОДНЯ», «СКИДКА 99%», «НЕ УПУСТИТЕ»).\n` +
+    `- Максимум 1 уместный эмодзи на всё сообщение (или вообще без них).\n` +
+    `- Заканчивай мягким живым вопросом (это повышает ответы и резко снижает риск спам-жалоб!).\n` +
+    `- Используй только те теги персонализации, которые уместны: {Имя}, {Любимая_Зона}, {Любимый_ПК}, {Любимый_Тариф}, {Категория_Баланса}, {Бонус_В_Подарок}, {Промокод}.\n` +
+    `- Стиль: ${toneMap[input.tone || 'gamer'] || toneMap.gamer}\n` +
+    (kbSnippet ? `\nКонтекст клуба (прайс и зоны, опирайся на реальные названия и цены):\n${kbSnippet}\n` : '') +
+    `\nВЕРНИ СТРОГО ВАЛИДНЫЙ JSON без markdown-обёрток:\n` +
+    `{"variants":[{"title":"Короткое название подхода","styleHint":"В чём фишка","text":"Текст сообщения с тегами"}, ...3 штуки]}`;
+
+  const userPrompt =
+    `Сегмент аудитории: ${input.segmentLabel || 'Гости клуба'}\n` +
+    `Цель рассылки: ${input.goal || 'Вернуть гостя в клуб'}\n` +
+    `Промокод: ${input.promoCode || '(не указан)'}\n` +
+    `Идея / детали от владельца: ${input.idea?.trim() || 'Пригласить поиграть, напомнить о любимой зоне/балансе и предложить забронировать место.'}\n\n` +
+    `Сделай 3 разных варианта:\n` +
+    `1) Мягкое личное приглашение (как будто пишет админ со смены)\n` +
+    `2) С акцентом на выгоду / бонус / промокод\n` +
+    `3) Короткий живой вопрос (высокий процент ответов, минимальный риск бана)`;
+
+  const res = await callLlm(
+    { ...settings, temperature: 0.85, maxTokens: Math.max(settings.maxTokens || 800, 1200) },
+    [
+      { role: 'system', content: sysPrompt },
+      { role: 'user', content: userPrompt },
+    ]
+  );
+
+  let raw = res.content.trim();
+  const fence = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence) raw = fence[1].trim();
+  const firstBrace = raw.indexOf('{');
+  const lastBrace = raw.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    raw = raw.slice(firstBrace, lastBrace + 1);
+  }
+
+  const parsed = JSON.parse(raw) as { variants?: CampaignVariant[] };
+  const variants = (Array.isArray(parsed?.variants) ? parsed.variants : [])
+    .filter((v) => v && typeof v.text === 'string' && v.text.trim().length > 0)
+    .slice(0, 3)
+    .map((v, i) => ({
+      title: String(v.title || `Вариант ${i + 1}`).trim(),
+      styleHint: String(v.styleHint || '').trim(),
+      text: String(v.text).trim(),
+    }));
+
+  if (variants.length === 0) {
+    throw new Error('AI не вернул варианты текста, попробуйте ещё раз');
+  }
+
+  return { variants, model: res.model };
+}
+
+/**
+ * Previews how AI rewriteCampaignMessage will uniquely rephrase up to 3 sample guest messages
+ * before the campaign is actually launched.
+ */
+export async function previewCampaignRewrites(
+  workspaceId: string,
+  samples: Array<{ name?: string; phone?: string; renderedText: string }>,
+  customPrompt?: string | null
+): Promise<Array<{ name: string; phone: string; original: string; rewritten: string }>> {
+  const out: Array<{ name: string; phone: string; original: string; rewritten: string }> = [];
+  for (const s of samples.slice(0, 3)) {
+    const rewritten = await rewriteCampaignMessage(
+      workspaceId,
+      s.renderedText,
+      { name: s.name || null, phone: s.phone || '' },
+      customPrompt || null
+    );
+    out.push({
+      name: s.name || 'Гость',
+      phone: s.phone || '',
+      original: s.renderedText,
+      rewritten,
+    });
+  }
+  return out;
+}
+

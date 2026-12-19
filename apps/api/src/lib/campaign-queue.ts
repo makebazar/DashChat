@@ -12,6 +12,101 @@ function getEffectiveWarmupLimit(account: { dailyLimit: number; createdAt: Date 
   return account.dailyLimit;
 }
 
+export interface CampaignSafetyOptions {
+  sendWindowStart?: number; // 0..23, default 10
+  sendWindowEnd?: number;   // 1..24, default 22
+  quietHoursEnabled?: boolean; // default true
+  maxPerHour?: number;      // default 25 per account
+  breakEvery?: number;      // default 15 messages
+  breakMinSec?: number;     // default 180 (3 min)
+  breakMaxSec?: number;     // default 360 (6 min)
+  scheduledAt?: string | null;
+}
+
+const DEFAULT_SAFETY: Required<Omit<CampaignSafetyOptions, 'scheduledAt'>> = {
+  sendWindowStart: 10,
+  sendWindowEnd: 22,
+  quietHoursEnabled: true,
+  maxPerHour: 25,
+  breakEvery: 15,
+  breakMinSec: 180,
+  breakMaxSec: 360,
+};
+
+export async function saveCampaignSafetyOptions(
+  campaignId: string,
+  opts: CampaignSafetyOptions
+): Promise<void> {
+  await redis.set(
+    `campaign:opts:${campaignId}`,
+    JSON.stringify({ ...DEFAULT_SAFETY, ...opts }),
+    'EX',
+    60 * 60 * 24 * 30
+  );
+}
+
+export async function getCampaignSafetyOptions(
+  campaignId: string
+): Promise<Required<Omit<CampaignSafetyOptions, 'scheduledAt'>> & { scheduledAt?: string | null }> {
+  try {
+    const raw = await redis.get(`campaign:opts:${campaignId}`);
+    if (raw) {
+      return { ...DEFAULT_SAFETY, ...JSON.parse(raw) };
+    }
+  } catch {
+    // ignore
+  }
+  return { ...DEFAULT_SAFETY, scheduledAt: null };
+}
+
+function getMsUntilSendWindow(
+  timezone: string,
+  startHour: number,
+  endHour: number
+): number {
+  let safeTz = timezone || 'Europe/Moscow';
+  const now = new Date();
+  let curHour = 12;
+  let curMin = 0;
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: safeTz,
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(now);
+    curHour = Number(parts.find((p) => p.type === 'hour')?.value ?? '12');
+    curMin = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
+  } catch {
+    safeTz = 'Europe/Moscow';
+  }
+
+  if (curHour >= startHour && curHour < endHour) {
+    return 0; // inside allowed window
+  }
+
+  // Calculate minutes until next startHour:00
+  let hoursWait = startHour - curHour;
+  if (hoursWait <= 0) hoursWait += 24;
+  const minsWait = hoursWait * 60 - curMin;
+  const jitterMs = Math.floor((60 + Math.random() * 240) * 1000); // +1..5 min natural jitter
+  return Math.max(60_000, minsWait * 60_000 + jitterMs);
+}
+
+async function getAccountHourlyCount(accountId: string): Promise<number> {
+  const hourKey = new Date().toISOString().slice(0, 13); // YYYY-MM-DDTHH
+  const val = await redis.get(`campaign:hourly:${accountId}:${hourKey}`);
+  return Number(val || 0);
+}
+
+async function incrementAccountHourlyCount(accountId: string): Promise<number> {
+  const hourKey = new Date().toISOString().slice(0, 13);
+  const key = `campaign:hourly:${accountId}:${hourKey}`;
+  const count = await redis.incr(key);
+  await redis.expire(key, 3700);
+  return count;
+}
+
 export const campaignQueue = new Queue('campaign-send', {
   connection: getBullConnection(),
 });
@@ -34,7 +129,7 @@ export async function scheduleNextCampaignStep(campaignId: string, workspaceId: 
     'send-next',
     { campaignId, workspaceId } satisfies CampaignJobData,
     {
-      delay: delayMs,
+      delay: Math.max(0, Math.round(delayMs)),
       removeOnComplete: true,
       removeOnFail: 100,
     }
@@ -151,6 +246,25 @@ export function startCampaignWorker() {
         return;
       }
 
+      const safety = await getCampaignSafetyOptions(campaignId);
+
+      // Anti-ban #1: Quiet hours check (never spam guests at night)
+      if (safety.quietHoursEnabled) {
+        const aiCfg = await prisma.aiSettings.findUnique({
+          where: { workspaceId },
+          select: { timezone: true },
+        });
+        const tz = (aiCfg as { timezone?: string } | null)?.timezone || 'Europe/Moscow';
+        const waitMs = getMsUntilSendWindow(tz, safety.sendWindowStart, safety.sendWindowEnd);
+        if (waitMs > 0) {
+          console.log(
+            `[campaign-queue] Campaign ${campaignId} paused for quiet hours (${safety.sendWindowStart}:00-${safety.sendWindowEnd}:00 ${tz}), resuming in ${Math.round(waitMs / 60000)}m`
+          );
+          await scheduleNextCampaignStep(campaignId, workspaceId, waitMs);
+          return;
+        }
+      }
+
       // Pick next pending recipient
       const recipient = await prisma.campaignRecipient.findFirst({
         where: { campaignId, status: RecipientStatus.PENDING },
@@ -200,6 +314,7 @@ export function startCampaignWorker() {
 
       let chosenAccount: (typeof connectedAccounts)[number] | null = null;
       let chosenChannel: ChannelType | null = null;
+      let hourlyCappedOnly = false;
 
       for (const ch of orderedChannels) {
         // Respect known check results: skip if explicitly false
@@ -207,18 +322,32 @@ export function startCampaignWorker() {
         if (ch === ChannelType.TELEGRAM && recipient.contact.hasTelegram === false) continue;
         if (ch === ChannelType.MAX && recipient.contact.hasMax === false) continue;
 
-        // Find connected account under daily warm-up limit
-        const candidate = connectedAccounts.find(
+        // Anti-ban #2: Warm-up daily limit + hourly velocity cap (maxPerHour per account)
+        const dailyCandidates = connectedAccounts.filter(
           (acc) => acc.channel === ch && acc.sentToday < getEffectiveWarmupLimit(acc)
         );
-        if (candidate) {
-          chosenAccount = candidate;
-          chosenChannel = ch;
-          break;
+        for (const acc of dailyCandidates) {
+          const hrCount = await getAccountHourlyCount(acc.id);
+          if (hrCount < safety.maxPerHour) {
+            chosenAccount = acc;
+            chosenChannel = ch;
+            break;
+          } else {
+            hourlyCappedOnly = true;
+          }
         }
+        if (chosenAccount) break;
       }
 
       if (!chosenAccount || !chosenChannel) {
+        // If accounts are only resting due to hourly cap, wait 10-15 min instead of skipping the guest
+        if (hourlyCappedOnly) {
+          const coolMs = Math.floor((10 + Math.random() * 5) * 60_000);
+          console.log(`[campaign-queue] Campaign ${campaignId} hit hourly cap (${safety.maxPerHour}/h), cooling for ${Math.round(coolMs / 60000)}m`);
+          await scheduleNextCampaignStep(campaignId, workspaceId, coolMs);
+          return;
+        }
+
         await prisma.$transaction([
           prisma.campaignRecipient.update({
             where: { id: recipient.id },
@@ -232,10 +361,28 @@ export function startCampaignWorker() {
             data: { failedCount: { increment: 1 } },
           }),
         ]);
-        // Continue immediately to next recipient
-        await scheduleNextCampaignStep(campaignId, workspaceId, 500);
+
+        // Anti-ban #3: Circuit breaker — auto-pause if 5 consecutive recipients fail/skip
+        const consecKey = `campaign:consec_fail:${campaignId}`;
+        const fails = await redis.incr(consecKey);
+        await redis.expire(consecKey, 1800);
+        if (fails >= 5) {
+          const paused = await prisma.campaign.update({
+            where: { id: campaignId },
+            data: { status: CampaignStatus.PAUSED },
+          });
+          emitToWorkspace(workspaceId, 'campaign:updated', paused);
+          console.warn(`[campaign-queue] Circuit breaker auto-paused campaign ${campaignId} after ${fails} consecutive skips/failures`);
+          return;
+        }
+
+        // Continue to next recipient
+        await scheduleNextCampaignStep(campaignId, workspaceId, 1500);
         return;
       }
+
+      // Reset consecutive-failure counter on valid send
+      await redis.del(`campaign:consec_fail:${campaignId}`).catch(() => {});
 
       let text =
         recipient.customText?.trim() ||
@@ -310,6 +457,7 @@ export function startCampaignWorker() {
         }),
       ]);
 
+      await incrementAccountHourlyCount(chosenAccount.id);
       await redis.sadd(`campaign:tried:${recipient.id}`, chosenChannel);
       await redis.expire(`campaign:tried:${recipient.id}`, 60 * 60 * 24);
 
@@ -333,10 +481,24 @@ export function startCampaignWorker() {
         },
       });
 
-      // Schedule next recipient with random anti-ban delay
-      const minMs = Math.max(1, campaign.delayMinSec) * 1000;
+      // Schedule next recipient with random anti-ban delay + human micro-batch break every N messages
+      const minMs = Math.max(5, campaign.delayMinSec) * 1000;
       const maxMs = Math.max(minMs, campaign.delayMaxSec * 1000);
-      const nextDelay = Math.floor(minMs + Math.random() * (maxMs - minMs));
+      let nextDelay = Math.floor(minMs + Math.random() * (maxMs - minMs));
+
+      const batchKey = `campaign:batch:${campaignId}`;
+      const batchCount = await redis.incr(batchKey);
+      await redis.expire(batchKey, 60 * 60 * 24);
+      if (safety.breakEvery > 0 && batchCount % safety.breakEvery === 0) {
+        const bMin = Math.max(60, safety.breakMinSec) * 1000;
+        const bMax = Math.max(bMin, safety.breakMaxSec * 1000);
+        const breakMs = Math.floor(bMin + Math.random() * (bMax - bMin));
+        nextDelay += breakMs;
+        console.log(
+          `[campaign-queue] Anti-ban break after ${batchCount} msgs in campaign ${campaignId}: +${Math.round(breakMs / 1000)}s`
+        );
+      }
+
       await scheduleNextCampaignStep(campaignId, workspaceId, nextDelay);
     },
     {
