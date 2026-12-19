@@ -107,6 +107,36 @@ async function incrementAccountHourlyCount(accountId: string): Promise<number> {
   return count;
 }
 
+export async function quarantineAccount(
+  accountId: string,
+  reason: string,
+  hours = 24
+): Promise<void> {
+  const ttlSec = Math.max(300, Math.round(hours * 3600));
+  await redis.set(`account:quarantine:${accountId}`, reason.slice(0, 300), 'EX', ttlSec);
+}
+
+export async function isAccountQuarantined(accountId: string): Promise<boolean> {
+  const val = await redis.get(`account:quarantine:${accountId}`);
+  return Boolean(val);
+}
+
+async function resetSentTodayIfNeeded(): Promise<void> {
+  try {
+    const todayKey = new Date().toISOString().slice(0, 10); // YYYY-MM-DD (UTC)
+    const lastReset = await redis.get('campaign:last_sent_today_reset');
+    if (lastReset === todayKey) return;
+    await prisma.channelAccount.updateMany({
+      where: { sentToday: { gt: 0 } },
+      data: { sentToday: 0 },
+    });
+    await redis.set('campaign:last_sent_today_reset', todayKey, 'EX', 60 * 60 * 48);
+    console.log(`[campaign-queue] Daily sentToday counters reset for ${todayKey}`);
+  } catch (err) {
+    console.error('[campaign-queue] Failed to reset sentToday:', err);
+  }
+}
+
 export const campaignQueue = new Queue('campaign-send', {
   connection: getBullConnection(),
 });
@@ -322,11 +352,12 @@ export function startCampaignWorker() {
         if (ch === ChannelType.TELEGRAM && recipient.contact.hasTelegram === false) continue;
         if (ch === ChannelType.MAX && recipient.contact.hasMax === false) continue;
 
-        // Anti-ban #2: Warm-up daily limit + hourly velocity cap (maxPerHour per account)
+        // Anti-ban #2: Warm-up daily limit + quarantine check + hourly velocity cap
         const dailyCandidates = connectedAccounts.filter(
           (acc) => acc.channel === ch && acc.sentToday < getEffectiveWarmupLimit(acc)
         );
         for (const acc of dailyCandidates) {
+          if (await isAccountQuarantined(acc.id)) continue;
           const hrCount = await getAccountHourlyCount(acc.id);
           if (hrCount < safety.maxPerHour) {
             chosenAccount = acc;
@@ -511,6 +542,12 @@ export function startCampaignWorker() {
     console.error(`[campaign-queue] Job ${job?.id} failed:`, err);
   });
 
+  // Daily midnight reset for ChannelAccount.sentToday
+  resetSentTodayIfNeeded().catch(() => {});
+  setInterval(() => {
+    resetSentTodayIfNeeded().catch(() => {});
+  }, 5 * 60_000);
+
   console.log('[campaign-queue] BullMQ campaign worker started');
   return worker;
 }
@@ -565,14 +602,16 @@ export async function fallbackCampaignRecipient(opts: {
     if (ch === ChannelType.TELEGRAM && rec.contact.hasTelegram === false) continue;
     if (ch === ChannelType.MAX && rec.contact.hasMax === false) continue;
 
-    const candidate = connectedAccounts.find(
+    const candidates = connectedAccounts.filter(
       (acc) => acc.channel === ch && acc.sentToday < getEffectiveWarmupLimit(acc)
     );
-    if (candidate) {
-      nextAccount = candidate;
+    for (const acc of candidates) {
+      if (await isAccountQuarantined(acc.id)) continue;
+      nextAccount = acc;
       nextChannel = ch;
       break;
     }
+    if (nextAccount) break;
   }
 
   if (!nextAccount || !nextChannel) {

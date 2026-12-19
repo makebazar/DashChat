@@ -5,6 +5,7 @@ import { prisma } from '../lib/prisma';
 import { requireAuth } from '../lib/auth';
 import {
   getCampaignSafetyOptions,
+  isAccountQuarantined,
   saveCampaignSafetyOptions,
   scheduleNextCampaignStep,
 } from '../lib/campaign-queue';
@@ -172,16 +173,18 @@ export async function campaignRoutes(app: FastifyInstance) {
 
     let chosen: (typeof connected)[number] | null = null;
     for (const ch of priority) {
-      const found = connected.find((a) => a.channel === ch);
-      if (found) {
-        chosen = found;
+      const candidates = connected.filter((a) => a.channel === ch);
+      for (const acc of candidates) {
+        if (await isAccountQuarantined(acc.id)) continue;
+        chosen = acc;
         break;
       }
+      if (chosen) break;
     }
     if (!chosen) {
       return reply.status(400).send({
         ok: false,
-        error: 'Нет подключённых аккаунтов в выбранных каналах',
+        error: 'Нет активных (не в карантине) аккаунтов в выбранных каналах',
       });
     }
 
@@ -238,12 +241,41 @@ export async function campaignRoutes(app: FastifyInstance) {
         tgUserId: contact.tgUserId,
         maxUserId: contact.maxUserId,
         body: text,
-        simulateTyping: true,
-        typingStyle: 'campaign',
+        simulateTyping: false,
+        typingStyle: 'quick',
       },
     });
 
-    return { ok: true, channel: chosen.channel, accountLabel: chosen.label, phone };
+    // Wait up to 5s for honest delivery status from the worker
+    let finalMsg = message;
+    for (let i = 0; i < 10; i++) {
+      await new Promise((r) => setTimeout(r, 500));
+      const fresh = await prisma.message.findUnique({ where: { id: message.id } });
+      if (!fresh) break;
+      finalMsg = fresh;
+      if (fresh.status !== MessageStatus.PENDING || fresh.error) {
+        break;
+      }
+    }
+
+    if (finalMsg.status === MessageStatus.FAILED || finalMsg.error) {
+      return reply.status(400).send({
+        ok: false,
+        channel: chosen.channel,
+        accountLabel: chosen.label,
+        error:
+          finalMsg.error ||
+          `Не удалось доставить через ${chosen.channel} (${chosen.label}) — проверьте подключение и прокси`,
+      });
+    }
+
+    return {
+      ok: true,
+      channel: chosen.channel,
+      accountLabel: chosen.label,
+      phone,
+      status: finalMsg.status,
+    };
   });
 
   app.post('/api/campaigns/:id/start', { preHandler: requireAuth }, async (request, reply) => {

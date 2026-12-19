@@ -529,6 +529,33 @@ async function handleWorkerEvent(evt: WorkerEvent) {
         }
       }
 
+      // Anti-fraud shield: detect PeerFlood / FloodWait / spam / ban / dead proxy errors
+      if (!ok && error) {
+        const isSevereBan =
+          /peer_?flood|spam|restricted|banned|deactivated|logged\s*out|account.*blocked/i.test(error);
+        const isFloodOrProxy =
+          /flood_?wait|too many requests|proxy.*407|socks5.*auth|401/i.test(error);
+        if (isSevereBan || isFloodOrProxy) {
+          const { quarantineAccount } = await import('./campaign-queue');
+          const hours = isSevereBan ? 24 : 1;
+          await quarantineAccount(accountId, error, hours).catch(() => {});
+          await prisma.channelAccount
+            .update({
+              where: { id: accountId },
+              data: {
+                lastError: `[Карантин ${hours}ч] ${error.slice(0, 240)}`,
+                ...(isSevereBan || /proxy.*407|socks5.*auth/i.test(error)
+                  ? { status: AccountStatus.ERROR }
+                  : {}),
+              },
+            })
+            .catch(() => {});
+          console.warn(
+            `[anti-ban] Quarantined account ${accountId} for ${hours}h due to: ${error.slice(0, 120)}`
+          );
+        }
+      }
+
       // Automatic cascade fallback for campaigns (deletes empty failed chat & tries next channel)
       let campaignChatCleanedUp = false;
       if (!ok && recipientId && nextStatus === MessageStatus.FAILED) {

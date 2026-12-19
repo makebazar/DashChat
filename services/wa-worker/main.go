@@ -525,6 +525,15 @@ func (m *Manager) sendMessage(ctx context.Context, cmd WorkerCommand) {
 	m.mu.RUnlock()
 	if !ok || !entry.Client.IsConnected() {
 		m.publish(ctx, WorkerEvent{
+			Type:        "session.status",
+			AccountID:   cmd.AccountID,
+			WorkspaceID: cmd.WorkspaceID,
+			Payload: map[string]interface{}{
+				"status": "ERROR",
+				"error":  "Сессия WhatsApp не подключена (проверьте прокси или переподключите QR)",
+			},
+		})
+		m.publish(ctx, WorkerEvent{
 			Type:        "message.ack",
 			AccountID:   cmd.AccountID,
 			WorkspaceID: cmd.WorkspaceID,
