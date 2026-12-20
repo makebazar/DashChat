@@ -195,6 +195,7 @@ model ChannelAccount {
   status      AccountStatus @default(DISCONNECTED)
   proxyUrl      String?
   autoReconnect Boolean       @default(true)
+  warmupEnabled Boolean       @default(true)
   dailyLimit    Int           @default(200)
   sentToday     Int           @default(0)
   lastQr        String?

@@ -5,7 +5,12 @@ import { getBullConnection, redis } from './redis';
 import { extractFirstName, renderTemplate } from './phone';
 import { emitToWorkspace, sendWorkerCommand } from './worker-bridge';
 
-function getEffectiveWarmupLimit(account: { dailyLimit: number; createdAt: Date }): number {
+export function getEffectiveWarmupLimit(account: {
+  dailyLimit: number;
+  createdAt: Date;
+  warmupEnabled?: boolean | null;
+}): number {
+  if (account.warmupEnabled === false) return account.dailyLimit;
   const ageDays = (Date.now() - account.createdAt.getTime()) / (1000 * 60 * 60 * 24);
   if (ageDays < 3) return Math.min(account.dailyLimit, 15);
   if (ageDays < 7) return Math.min(account.dailyLimit, 35);
@@ -345,6 +350,10 @@ export function startCampaignWorker() {
       let chosenAccount: (typeof connectedAccounts)[number] | null = null;
       let chosenChannel: ChannelType | null = null;
       let hourlyCappedOnly = false;
+      let hitWarmupLimit = false;
+      let hitDailyLimit = false;
+      let hitQuarantine = false;
+      let hadConnectedForEligibleChannel = false;
 
       for (const ch of orderedChannels) {
         // Respect known check results: skip if explicitly false
@@ -352,12 +361,27 @@ export function startCampaignWorker() {
         if (ch === ChannelType.TELEGRAM && recipient.contact.hasTelegram === false) continue;
         if (ch === ChannelType.MAX && recipient.contact.hasMax === false) continue;
 
+        const chAccounts = connectedAccounts.filter((acc) => acc.channel === ch);
+        if (chAccounts.length > 0) hadConnectedForEligibleChannel = true;
+
         // Anti-ban #2: Warm-up daily limit + quarantine check + hourly velocity cap
-        const dailyCandidates = connectedAccounts.filter(
-          (acc) => acc.channel === ch && acc.sentToday < getEffectiveWarmupLimit(acc)
-        );
+        const dailyCandidates: typeof chAccounts = [];
+        for (const acc of chAccounts) {
+          const effLimit = getEffectiveWarmupLimit(acc);
+          if (acc.sentToday < effLimit) {
+            dailyCandidates.push(acc);
+          } else if (acc.warmupEnabled && effLimit < acc.dailyLimit) {
+            hitWarmupLimit = true;
+          } else {
+            hitDailyLimit = true;
+          }
+        }
+
         for (const acc of dailyCandidates) {
-          if (await isAccountQuarantined(acc.id)) continue;
+          if (await isAccountQuarantined(acc.id)) {
+            hitQuarantine = true;
+            continue;
+          }
           const hrCount = await getAccountHourlyCount(acc.id);
           if (hrCount < safety.maxPerHour) {
             chosenAccount = acc;
@@ -379,12 +403,25 @@ export function startCampaignWorker() {
           return;
         }
 
+        let skipReason = 'Нет доступного канала для этого номера';
+        if (hitWarmupLimit) {
+          skipReason =
+            'Достигнут дневной лимит прогрева нового аккаунта (15/35 в день) — отключите прогрев или увеличьте лимит в Настройках → Аккаунты';
+        } else if (hitDailyLimit) {
+          skipReason =
+            'Достигнут дневной лимит рассылки аккаунта — увеличьте лимит или сбросьте счётчик в Настройках → Аккаунты';
+        } else if (hitQuarantine) {
+          skipReason = 'Аккаунт на временной паузе (антибан-карантин после серии ошибок)';
+        } else if (!hadConnectedForEligibleChannel) {
+          skipReason = 'Нет подключённого аккаунта в доступных для этого гостя каналах';
+        }
+
         await prisma.$transaction([
           prisma.campaignRecipient.update({
             where: { id: recipient.id },
             data: {
               status: RecipientStatus.SKIPPED,
-              error: 'No available channel or all accounts reached daily limit',
+              error: skipReason,
             },
           }),
           prisma.campaign.update({

@@ -50,6 +50,26 @@ export async function campaignRoutes(app: FastifyInstance) {
     });
   });
 
+  app.get('/api/campaigns/:id', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const { id } = request.params as { id: string };
+    const campaign = await prisma.campaign.findFirst({
+      where: { id, workspaceId },
+      include: {
+        recipients: {
+          orderBy: { updatedAt: 'desc' },
+          include: {
+            contact: {
+              select: { id: true, name: true, phone: true },
+            },
+          },
+        },
+      },
+    });
+    if (!campaign) return reply.status(404).send({ error: 'Кампания не найдена' });
+    return campaign;
+  });
+
   app.post('/api/campaigns', { preHandler: requireAuth }, async (request, reply) => {
     const { workspaceId } = request.auth!;
     const parsed = createCampaignSchema.safeParse(request.body);

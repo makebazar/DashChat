@@ -8,6 +8,7 @@ import { requireAuth } from '../lib/auth';
 import { normalizePhone } from '../lib/phone';
 import { emitToWorkspace, sendWorkerCommand } from '../lib/worker-bridge';
 import { checkWorkspaceProxies, normalizeProxyUrl, probeProxy } from '../lib/resilience';
+import { getEffectiveWarmupLimit } from '../lib/campaign-queue';
 
 const execFileAsync = promisify(execFile);
 
@@ -17,6 +18,7 @@ const createAccountSchema = z.object({
   phone: z.string().optional(),
   proxyUrl: z.string().optional(),
   dailyLimit: z.number().int().min(1).max(10000).optional(),
+  warmupEnabled: z.boolean().optional(),
 });
 
 const updateAccountSchema = z.object({
@@ -24,6 +26,8 @@ const updateAccountSchema = z.object({
   phone: z.string().nullable().optional(),
   proxyUrl: z.string().nullable().optional(),
   dailyLimit: z.number().int().min(1).max(10000).optional(),
+  warmupEnabled: z.boolean().optional(),
+  resetSentToday: z.boolean().optional(),
   reconnect: z.boolean().optional(),
 });
 
@@ -34,13 +38,21 @@ const updateProfileSchema = z.object({
   avatarBase64: z.string().max(4_000_000).optional(),
 });
 
+function withEffectiveLimit<T extends { dailyLimit: number; createdAt: Date; warmupEnabled: boolean }>(acc: T) {
+  return {
+    ...acc,
+    effectiveDailyLimit: getEffectiveWarmupLimit(acc),
+  };
+}
+
 export async function accountRoutes(app: FastifyInstance) {
   app.get('/api/accounts', { preHandler: requireAuth }, async (request) => {
     const { workspaceId } = request.auth!;
-    return prisma.channelAccount.findMany({
+    const rows = await prisma.channelAccount.findMany({
       where: { workspaceId },
       orderBy: { createdAt: 'desc' },
     });
+    return rows.map(withEffectiveLimit);
   });
 
   app.post('/api/accounts/test-proxy', { preHandler: requireAuth }, async (request, reply) => {
@@ -68,7 +80,7 @@ export async function accountRoutes(app: FastifyInstance) {
     if (!parsed.success) {
       return reply.status(400).send({ error: parsed.error.flatten() });
     }
-    const { channel, label, phone, proxyUrl, dailyLimit } = parsed.data;
+    const { channel, label, phone, proxyUrl, dailyLimit, warmupEnabled } = parsed.data;
     const rawProxy = proxyUrl?.trim() || '';
     const normalizedProxy = rawProxy ? normalizeProxyUrl(rawProxy) : null;
     if (rawProxy && !normalizedProxy) {
@@ -83,10 +95,11 @@ export async function accountRoutes(app: FastifyInstance) {
         phone: phone ? normalizePhone(phone) || phone.trim() : null,
         proxyUrl: normalizedProxy,
         dailyLimit: dailyLimit ?? 200,
+        warmupEnabled: warmupEnabled ?? true,
       },
     });
 
-    return reply.status(201).send(account);
+    return reply.status(201).send(withEffectiveLimit(account));
   });
 
   app.patch('/api/accounts/:id', { preHandler: requireAuth }, async (request, reply) => {
@@ -100,7 +113,7 @@ export async function accountRoutes(app: FastifyInstance) {
     const existing = await prisma.channelAccount.findFirst({ where: { id, workspaceId } });
     if (!existing) return reply.status(404).send({ error: 'Аккаунт не найден' });
 
-    const { label, phone, proxyUrl, dailyLimit, reconnect } = parsed.data;
+    const { label, phone, proxyUrl, dailyLimit, warmupEnabled, resetSentToday, reconnect } = parsed.data;
     let nextProxy = existing.proxyUrl;
     if (proxyUrl !== undefined) {
       const rawProxy = proxyUrl?.trim() || '';
@@ -124,11 +137,14 @@ export async function accountRoutes(app: FastifyInstance) {
         phone: nextPhone,
         proxyUrl: nextProxy,
         ...(dailyLimit !== undefined ? { dailyLimit } : {}),
+        ...(warmupEnabled !== undefined ? { warmupEnabled } : {}),
+        ...(resetSentToday ? { sentToday: 0 } : {}),
         ...(reconnect ? { status: AccountStatus.CONNECTING, lastError: null } : {}),
       },
     });
 
-    emitToWorkspace(workspaceId, 'account:updated', updated);
+    const enriched = withEffectiveLimit(updated);
+    emitToWorkspace(workspaceId, 'account:updated', enriched);
 
     if (reconnect) {
       await sendWorkerCommand(existing.channel, {
@@ -142,7 +158,7 @@ export async function accountRoutes(app: FastifyInstance) {
       });
     }
 
-    return updated;
+    return enriched;
   });
 
   app.get('/api/accounts/:id/profile', { preHandler: requireAuth }, async (request, reply) => {
