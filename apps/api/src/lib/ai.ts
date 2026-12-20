@@ -645,6 +645,17 @@ export async function generateConversationReply(
   return content;
 }
 
+const REWRITE_STYLE_ANGLES = [
+  'Начни с короткого дружелюбного приветствия и сразу перейди к сути. Перестрой порядок предложений по сравнению с исходником.',
+  'Напиши максимально живо и по-свойски, как админ клуба в личке, без шаблонных оборотов и канцеляризмов.',
+  'Сделай акцент на выгоде/бонусе в первой половине сообщения, а в конце задай лёгкий вопрос.',
+  'Напиши чуть короче и динамичнее исходника, используя другие синонимы и другую структуру фраз.',
+  'Начни с мягкого вопроса или обращения по имени, затем коротко расскажи о предложении своими словами.',
+  'Переформулируй максимально естественно, как будто пишешь знакомому гостю впервые — не копируй формулировки из шаблона.',
+  'Разбей мысль на 2 коротких, лёгких предложения другими словами, сохранив дружелюбный живой тон.',
+  'Сделай спокойное, ненавязчивое приглашение от лица клуба, полностью заменив обороты речи из исходника.',
+];
+
 export async function rewriteCampaignMessage(
   workspaceId: string,
   baseText: string,
@@ -657,27 +668,35 @@ export async function rewriteCampaignMessage(
       return baseText;
     }
 
+    const angle =
+      REWRITE_STYLE_ANGLES[Math.floor(Math.random() * REWRITE_STYLE_ANGLES.length)];
+
     const instruction =
       customPrompt?.trim() ||
       settings.campaignRewritePrompt ||
       'Перефразируй сообщение естественно и дружелюбно, сохранив смысл, цифры и ссылки. Верни только готовый текст.';
 
     const { content } = await callLlm(
-      { ...settings, temperature: Math.max(0.7, settings.temperature) },
+      { ...settings, temperature: Math.max(0.95, settings.temperature) },
       [
         {
           role: 'system',
           content:
-            `${instruction}\nТвоё имя: ${settings.assistantName}. Тон: ${TONE_INSTRUCTIONS[settings.tone] || ''}` +
+            `${instruction}\n` +
+            `ВАЖНО ДЛЯ АНТИСПАМА: обязательно перестрой структуру предложений и используй другие формулировки — НЕ копируй дословно фразы из исходника (заменить 1 слово недостаточно). ` +
+            `При этом строго сохрани ВСЕ факты: имя гостя, название/адрес клуба, точные суммы/бонусы, промокод и условия. Верни ТОЛЬКО готовый текст сообщения без кавычек и пояснений.\n` +
+            `Стиль для этого сообщения: ${angle}\n` +
+            `Твоё имя: ${settings.assistantName}. Тон: ${TONE_INSTRUCTIONS[settings.tone] || ''}` +
             (contact.name ? `\nИмя получателя: ${contact.name}` : ''),
         },
         {
           role: 'user',
-          content: `Исходный текст рассылки:\n${baseText}`,
+          content: `Исходный текст рассылки (перепиши своими словами):\n${baseText}`,
         },
       ]
     );
-    return content || baseText;
+    const cleaned = (content || '').trim().replace(/^["«]|["»]$/g, '').trim();
+    return cleaned || baseText;
   } catch (err) {
     console.error('[ai] Campaign rewrite failed, falling back to original text:', err);
     return baseText;
