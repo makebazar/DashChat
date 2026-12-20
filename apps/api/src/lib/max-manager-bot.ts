@@ -137,22 +137,25 @@ export async function notifyManagerMaxEscalation(params: {
   const chatId = params.chatId?.trim();
   if (!token || !chatId) return;
 
-  const clientLabel = params.contactName
-    ? `${escapeHtml(params.contactName)} (${escapeHtml(params.contactPhone)})`
-    : escapeHtml(params.contactPhone);
+  const channelLabel =
+    params.channel === 'WHATSAPP'
+      ? 'WhatsApp'
+      : params.channel === 'TELEGRAM'
+        ? 'Telegram'
+        : params.channel === 'MAX'
+          ? 'MAX'
+          : params.channel;
 
-  const memoryBlock =
-    params.aiMemory && params.aiMemory.length > 0
-      ? `\n🧠 <b>Память:</b> ${escapeHtml(params.aiMemory.slice(0, 5).join('; '))}`
-      : '';
+  const clientLine = params.contactName
+    ? `${escapeHtml(params.contactName)} · <code>${escapeHtml(params.contactPhone)}</code>`
+    : `<code>${escapeHtml(params.contactPhone)}</code>`;
 
   const text =
-    `🔔 <b>Уточнение от AI-ассистента</b>\n` +
-    `👤 <b>Гость:</b> ${clientLabel} [${escapeHtml(params.channel)}]` +
-    memoryBlock +
-    `\n\n💬 <b>Гость написал:</b>\n«${escapeHtml(params.clientMessage.slice(0, 500))}»` +
-    `\n\n❓ <b>Вопрос AI админу:</b>\n<b>${escapeHtml(params.questionForManager)}</b>` +
-    `\n\n<i>↩️ Ответьте (Reply) на это сообщение, и AI сама красиво напишет гостю!</i>`;
+    `🔔 <b>Нужно уточнение</b> · ${escapeHtml(channelLabel)}\n` +
+    `👤 ${clientLine}\n\n` +
+    `💬 <i>«${escapeHtml(params.clientMessage.slice(0, 500))}»</i>\n\n` +
+    `❓ <b>${escapeHtml(params.questionForManager)}</b>\n\n` +
+    `↩️ <i>Ответьте (Reply) на это сообщение</i>`;
 
   try {
     const mid = await sendMaxMessage(token, chatId, text, { format: 'html' });
