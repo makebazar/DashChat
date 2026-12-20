@@ -157,13 +157,28 @@ export async function getPlatformTgBotInfo(): Promise<{
   }
 }
 
+export function parseTgChatTarget(raw: string): { chatId: string; threadId?: number } {
+  const trimmed = String(raw || '').trim();
+  const colonIdx = trimmed.lastIndexOf(':');
+  if (colonIdx > 0) {
+    const base = trimmed.slice(0, colonIdx).trim();
+    const tid = Number(trimmed.slice(colonIdx + 1).trim());
+    if (base && Number.isInteger(tid) && tid > 0) {
+      return { chatId: base, threadId: tid };
+    }
+  }
+  return { chatId: trimmed };
+}
+
 export async function testTelegramManagerBot(botToken: string, chatId: string) {
   const resolvedToken = (botToken || '').trim() || getPlatformTgBotToken();
   if (!resolvedToken) {
     throw new Error('Токен Telegram-бота не задан');
   }
+  const target = parseTgChatTarget(chatId);
   const result = (await tgApi(resolvedToken, 'sendMessage', {
-    chat_id: chatId.trim(),
+    chat_id: target.chatId,
+    ...(target.threadId ? { message_thread_id: target.threadId } : {}),
     parse_mode: 'HTML',
     text:
       '✅ <b>DashChat AI подключён!</b>\n' +
@@ -185,8 +200,9 @@ export async function notifyManagerTelegramEscalation(params: {
   aiMemory?: string[];
 }) {
   const token = (params.botToken || '').trim() || getPlatformTgBotToken();
-  const chatId = params.chatId?.trim();
-  if (!token || !chatId) return;
+  const rawChatId = params.chatId?.trim();
+  if (!token || !rawChatId) return;
+  const target = parseTgChatTarget(rawChatId);
 
   const clientLabel = params.contactName
     ? `${escapeHtml(params.contactName)} (${escapeHtml(params.contactPhone)})`
@@ -207,7 +223,8 @@ export async function notifyManagerTelegramEscalation(params: {
 
   try {
     const sent = (await tgApi(token, 'sendMessage', {
-      chat_id: chatId,
+      chat_id: target.chatId,
+      ...(target.threadId ? { message_thread_id: target.threadId } : {}),
       parse_mode: 'HTML',
       text,
     })) as { message_id?: number };
@@ -289,6 +306,8 @@ export function startTelegramManagerBotPoller(
             update_id: number;
             message?: {
               message_id: number;
+              message_thread_id?: number;
+              is_topic_message?: boolean;
               chat?: { id: number; type?: string; title?: string; first_name?: string; last_name?: string; username?: string };
               from?: { first_name?: string; last_name?: string; username?: string };
               text?: string;
@@ -305,6 +324,10 @@ export function startTelegramManagerBotPoller(
             const msg = upd.message;
             const text = msg?.text?.trim() || '';
             const chatId = msg?.chat?.id ? String(msg.chat.id) : '';
+            const threadId =
+              msg?.is_topic_message && typeof msg.message_thread_id === 'number' && msg.message_thread_id > 0
+                ? msg.message_thread_id
+                : undefined;
             if (!text || !chatId) continue;
 
             // 1. Check for one-time club linking command (/link CODE or /start link_CODE)
@@ -322,21 +345,24 @@ export function startTelegramManagerBotPoller(
               if (!matched) {
                 await tgApi(token, 'sendMessage', {
                   chat_id: chatId,
+                  ...(threadId ? { message_thread_id: threadId } : {}),
                   reply_to_message_id: msg?.message_id,
                   text: '❌ Код привязки не найден или истёк. Сгенерируйте новый код в DashAdmin → Маркетинг → Настройки AI.',
                 }).catch(() => {});
                 continue;
               }
 
-              const chatTitle =
+              const baseTitle =
                 msg?.chat?.title ||
                 [msg?.chat?.first_name, msg?.chat?.last_name].filter(Boolean).join(' ') ||
                 (msg?.chat?.username ? `@${msg.chat.username}` : `Chat ${chatId}`);
+              const storedChatId = threadId ? `${chatId}:${threadId}` : chatId;
+              const chatTitle = threadId ? `${baseTitle} (тема #${threadId})` : baseTitle;
 
               await prisma.aiSettings.update({
                 where: { id: matched.id },
                 data: {
-                  tgNotifyChatId: chatId,
+                  tgNotifyChatId: storedChatId,
                   tgNotifyChatTitle: chatTitle,
                   ...(token === platformToken ? { tgNotifyBotToken: null } : {}),
                 },
@@ -345,10 +371,11 @@ export function startTelegramManagerBotPoller(
               const clubTitle = matched.companyName || matched.workspace.name || 'клуба';
               await tgApi(token, 'sendMessage', {
                 chat_id: chatId,
+                ...(threadId ? { message_thread_id: threadId } : {}),
                 reply_to_message_id: msg?.message_id,
                 parse_mode: 'HTML',
                 text:
-                  `✅ <b>Чат привязан к клубу «${escapeHtml(clubTitle)}»!</b>\n\n` +
+                  `✅ <b>${threadId ? 'Эта тема привязана' : 'Чат привязан'} к клубу «${escapeHtml(clubTitle)}»!</b>\n\n` +
                   `Сюда будут приходить уточнения от AI-ассистента (свободные ПК, бронь и т.д.).\n` +
                   `Просто ответьте (<i>Reply</i>) на вопрос бота — и AI сразу напишет гостю.`,
               }).catch(() => {});
@@ -360,7 +387,7 @@ export function startTelegramManagerBotPoller(
             if (!replyToId) continue;
 
             const matchingWorkspaces = entries
-              .filter((e) => e.chatId === chatId)
+              .filter((e) => parseTgChatTarget(e.chatId).chatId === chatId)
               .map((e) => e.workspaceId);
             if (matchingWorkspaces.length === 0) continue;
 
@@ -381,6 +408,7 @@ export function startTelegramManagerBotPoller(
               );
               await tgApi(token, 'sendMessage', {
                 chat_id: chatId,
+                ...(threadId ? { message_thread_id: threadId } : {}),
                 reply_to_message_id: msg?.message_id,
                 parse_mode: 'HTML',
                 text: `✅ <b>Принято!</b> AI отправляет гостю:\n\n<i>${escapeHtml(
@@ -390,6 +418,7 @@ export function startTelegramManagerBotPoller(
             } catch (err) {
               await tgApi(token, 'sendMessage', {
                 chat_id: chatId,
+                ...(threadId ? { message_thread_id: threadId } : {}),
                 reply_to_message_id: msg?.message_id,
                 text: `⚠️ Не удалось отправить ответ гостю: ${
                   err instanceof Error ? err.message : 'ошибка'
