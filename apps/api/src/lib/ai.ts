@@ -38,7 +38,7 @@ async function setAiTypingState(
 }
 
 const SYSTEM_CONTACT_NAME_RE =
-  /^(безопасность|поддержка|служба поддержки|уведомления|сервис|администрация|max|telegram|whatsapp|system|security|support)$/i;
+  /^(безопасность|поддержка|служба поддержки|уведомления|сервис|администрация|max|max\s+для\s+бизнеса|telegram|whatsapp|system|security|support)$/i;
 
 const SYSTEM_MESSAGE_PATTERNS: RegExp[] = [
   /ваш профиль временно ограничен/i,
@@ -47,6 +47,11 @@ const SYSTEM_MESSAGE_PATTERNS: RegExp[] = [
   /пройдите восстановление профиля/i,
   /передаю ваш вопрос живому специалисту/i,
   /код подтверждения/i,
+  /код для входа в telegram/i,
+  /приглашает вас подключить бизнес-аккаунт/i,
+  /статус изменен на бизнес-аккаунт/i,
+  /спасибо,\s*что подключили бизнес-аккаунт/i,
+  /^если у вас возникли вопросы,\s*вы можете обратиться в поддержку[.!]*$/i,
 ];
 
 const HOSTILE_OR_OPTOUT_PATTERNS: RegExp[] = [
@@ -61,6 +66,7 @@ export function isSystemOrServiceMessage(
   const name = (contact?.name || '').trim();
   const phone = (contact?.phone || '').trim();
   if (name && SYSTEM_CONTACT_NAME_RE.test(name)) return true;
+  if (phone === '+42777' || phone === '42777' || phone === 'tg:777000') return true;
   // MAX service accounts often have short numeric IDs (< 1_000_000) without phone numbers
   const maxIdMatch = phone.match(/^max:(\d+)$/i);
   if (maxIdMatch && Number(maxIdMatch[1]) > 0 && Number(maxIdMatch[1]) < 1_000_000) {
@@ -215,11 +221,14 @@ export function buildSystemPrompt(
     `\nКАК ОБЩАТЬСЯ КАК ЖИВОЙ ЧЕЛОВЕК (ОЧЕНЬ ВАЖНО):` +
       `\n- Пиши просто, естественно и коротко — как реальный администратор клуба в мессенджере. Без канцеляризмов («бронь подтверждена: ...», «к сожалению, назвать не смогу», «буду рад помочь»).` +
       `\n- Держи ЕДИНОЕ обращение («ты» ИЛИ «вы») на протяжении всего диалога! Посмотри предыдущие сообщения: если уже общались на «ты» — продолжай строго на «ты», если на «вы» — на «вы», никогда не перескакивай.` +
-      `\n- Никогда не повторяй свою же фразу из прошлого сообщения (например, два раза подряд «Секунду, уточню у админа»).` +
+      `\n- Никогда не повторяй свою же фразу или вопрос из прошлого сообщения (например, не спрашивай имя дважды и не пиши два раза подряд «Секунду, уточню у админа»).` +
       `\n- КОГДА ЛУЧШЕ ПРОМОЛЧАТЬ: если гость просто написал короткую реакцию/подтверждение («ок», «окей», «лады», «хорошо», «понял», «жду», «спс», «спасибо», «до вечера», «👍») после того, как ты уже пообещал(а) уточнить у админа ИЛИ уже закрыл(а) вопрос/бронь — верни строго один тег [NO_REPLY] без какого-либо другого текста! Живой человек не отвечает новым абзацем на каждое «ок».` +
+      `\n\nПОНИМАНИЕ РАЗГОВОРНОГО ВРЕМЕНИ И КОНТЕКСТА:` +
+      `\n- Правильно понимай разговорное время на русском: «на час дня» / «в час дня» / «к часу» = 13:00 (это ВРЕМЯ начала, а не длительность 1 час!), «в два дня» = 14:00, «полвторого» = 13:30, «к 8 вечера» / «к 8» = 20:00, «к полуночи» = 00:00, «сейчас» = текущее время клуба.` +
+      `\n- Если гость отказался от предыдущего варианта («не спасибо», «отбой») и позже задал новый вопрос без указания времени (например, «А PS2 свободна?») — НЕ притягивай старое время (например, 20:00) от прошлой отклонённой брони! Сначала коротко уточни, на какое время (прямо сейчас или к конкретному часу), или если из контекста ясно «сейчас» — проверяй на сейчас.` +
       `\n\nРАСЧЁТ ЦЕНЫ ПО ВРЕМЕНИ:` +
-      `\n- Если гость спрашивает, сколько будет стоить сессия на конкретный интервал (например, «приду через 2 часа и просижу до 12 дня») — посчитай САМ по прайсу из Базы знаний, НЕ делай [ESCALATE] ради расчёта!` +
-      `\n- Внимательно разбей ВЕСЬ интервал от точного времени прихода (текущее время + смещение) до времени ухода на все отрезки (например: 20:40–22:00 вечерний + 22:00–08:00 ночной + 08:00–12:00 дневной), НЕ пропускай ни одного часа до начала ночного пакета, и сложи все части.` +
+      `\n- Если гость спрашивает, сколько будет стоить конкретный ПК или сессия на интервал (например, «ПК 24 с 04:00 до 06:30» или «приду через 2 часа и просижу до 12 дня») — сначала найди зону этого ПК в разделе «Распределение ПК по зонам» в Базе знаний, затем посчитай цену САМ по прайсу (включая дробные часы, например 2,5 ч = 2,5 × почасовой тариф, и подскажи, если пакет 3 ч или 5 ч выходит выгоднее). НЕ делай [ESCALATE] ради расчёта цены!` +
+      `\n- Внимательно разбей ВЕСЬ интервал от точного времени прихода до времени ухода на все отрезки (например: 20:40–22:00 вечерний + 22:00–08:00 ночной + 08:00–12:00 дневной), НЕ пропускай ни одного часа и сложи все части.` +
       `\n\nГРАНИЦЫ РОЛИ (СТРОГО):` +
       `\n- Ты общаешься ТОЛЬКО по вопросам клуба (тарифы, зоны, железо, свободные ПК, бронь, адрес, игры, акции, режим работы).` +
       `\n- НЕ отвечай на посторонние темы (маршруты в другие города, математика/число Пи, домашние задания, политика, погода и т.д.) — вежливо скажи, что помогаешь только по вопросам клуба.` +
@@ -240,7 +249,8 @@ export function buildSystemPrompt(
     parts.push(
       `\nАКТИВНЫЕ УТОЧНЕНИЯ (ты УЖЕ спросил(а) об этом у админа в зале и ждёшь его ответ):` +
         `\n- ${options.pendingEscalations.join('\n- ')}` +
-        `\nНЕ создавай повторный [ESCALATE] по этим темам и НЕ повторяй «Секунду, уточню у админа...»! Если гость просто написал «ок / лады / жду / хорошо» — верни строго [NO_REPLY].`
+        `\nНЕ создавай повторный [ESCALATE] по ТЕМ ЖЕ условиям и НЕ повторяй «Секунду, уточню у админа...»! Если гость просто написал «ок / лады / жду / хорошо» — верни строго [NO_REPLY].` +
+        `\nНО если гость ИЗМЕНИЛ условия (например, поменял время с 20:00 на 13:00 или сменил зону/ПК) — смело используй новый [ESCALATE: ...] с обновлёнными условиями, система сама заменит старую заявку.`
     );
   }
 
@@ -251,7 +261,7 @@ export function buildSystemPrompt(
         `\nВместо этого начни свой ответ строго с тега:` +
         `\n[ESCALATE: <краткий конкретный вопрос администратору на смене с деталями гостя>]` +
         `\nА на следующей строке напиши вежливое сообщение гостю (например: «${settings.escalationClientPhrase || 'Секунду, уточню у админа в зале и сразу вернусь!'}»).` +
-        `\nВАЖНО: НИКОГДА не используй тег [ESCALATE] для оффтопа (не по теме клуба) и не отправляй [ESCALATE] повторно, если уже уточняешь этот вопрос.`
+        `\nВАЖНО: НИКОГДА не используй тег [ESCALATE] для оффтопа (не по теме клуба) или ради простого расчёта цены по прайсу, и не дублируй [ESCALATE], если условия не изменились.`
     );
   }
 
@@ -843,6 +853,132 @@ export async function triggerAutoReplyIfEnabled(
   }
 }
 
+const RU_MOBILE_IN_TEXT_RE =
+  /(?:^|[^\d])(?:\+?7|8)?[\s()-]*(9\d{2})[\s()-]*(\d{3})[\s()-]*(\d{2})[\s()-]*(\d{2})(?!\d)/;
+
+export function extractRussianPhoneFromText(text?: string | null): string | null {
+  const body = (text || '').trim();
+  if (!body) return null;
+  const m = body.match(RU_MOBILE_IN_TEXT_RE);
+  if (!m) return null;
+  return `+7${m[1]}${m[2]}${m[3]}${m[4]}`;
+}
+
+function isRealRuMobile(phone?: string | null): boolean {
+  return /^\+79\d{9}$/.test((phone || '').trim());
+}
+
+/**
+ * If a guest writes from Telegram/MAX with a hidden/synthetic phone (e.g. tg:7546485828)
+ * and mentions their real phone number in chat (e.g. "Аккаунт 9019001155" or "+7 996 305-88-14"),
+ * automatically link/merge this conversation with the existing CRM Contact in the workspace.
+ */
+async function tryLinkContactByMentionedPhone(
+  workspaceId: string,
+  conversationId: string,
+  incomingText: string
+): Promise<boolean> {
+  const mentionedPhone = extractRussianPhoneFromText(incomingText);
+  if (!mentionedPhone) return false;
+
+  const conv = await prisma.conversation.findFirst({
+    where: { id: conversationId, workspaceId },
+    include: { contact: true },
+  });
+  if (!conv || !conv.contact) return false;
+
+  const current = conv.contact;
+  if (current.phone === mentionedPhone) return false;
+
+  const currentHasCrm = Boolean(current.notes && current.notes.includes('[Клубная CRM]'));
+  // Do not hijack an already-identified real CRM guest if they happen to mention someone else's phone
+  if (currentHasCrm && isRealRuMobile(current.phone)) return false;
+
+  const existingTarget = await prisma.contact.findUnique({
+    where: { workspaceId_phone: { workspaceId, phone: mentionedPhone } },
+  });
+
+  if (existingTarget && existingTarget.id !== current.id) {
+    const mergedMemory = Array.from(
+      new Set([...(existingTarget.aiMemory || []), ...(current.aiMemory || [])])
+    ).slice(0, 20);
+    const mergedTags = Array.from(
+      new Set([...(existingTarget.tags || []), ...(current.tags || [])])
+    ).slice(0, 30);
+
+    await prisma.contact.update({
+      where: { id: existingTarget.id },
+      data: {
+        ...(current.tgUserId && !existingTarget.tgUserId ? { tgUserId: current.tgUserId, hasTelegram: true } : {}),
+        ...(current.tgUsername && !existingTarget.tgUsername ? { tgUsername: current.tgUsername } : {}),
+        ...(current.maxUserId && !existingTarget.maxUserId ? { maxUserId: current.maxUserId, hasMax: true } : {}),
+        ...(current.waJid && !existingTarget.waJid ? { waJid: current.waJid, hasWhatsApp: true } : {}),
+        aiMemory: mergedMemory,
+        tags: mergedTags,
+      },
+    });
+
+    const conflictingConv = await prisma.conversation.findUnique({
+      where: {
+        workspaceId_contactId_channel_accountId: {
+          workspaceId,
+          contactId: existingTarget.id,
+          channel: conv.channel,
+          accountId: conv.accountId,
+        },
+      },
+      select: { id: true },
+    });
+
+    if (!conflictingConv) {
+      await prisma.conversation.update({
+        where: { id: conv.id },
+        data: { contactId: existingTarget.id },
+      });
+      const remainingRefs = await prisma.conversation.count({ where: { contactId: current.id } });
+      const remainingCampaigns = await prisma.campaignRecipient.count({ where: { contactId: current.id } });
+      if (remainingRefs === 0 && remainingCampaigns === 0) {
+        await prisma.contact.delete({ where: { id: current.id } }).catch(() => {});
+      }
+      console.log(
+        `[ai] Linked conv=${conv.id} from ${current.phone} to existing CRM contact ${existingTarget.phone} (${existingTarget.name || ''})`
+      );
+      emitToWorkspace(workspaceId, 'conversation:updated', { conversationId: conv.id });
+      return true;
+    } else {
+      // A conversation for existingTarget already exists on this channel/account:
+      // mirror CRM notes & name onto current contact so AI immediately knows the guest's CRM profile
+      await prisma.contact.update({
+        where: { id: current.id },
+        data: {
+          ...(existingTarget.notes && !currentHasCrm ? { notes: existingTarget.notes } : {}),
+          ...(existingTarget.name && (!current.name || current.name.startsWith('tg:') || current.name.startsWith('max:'))
+            ? { name: existingTarget.name }
+            : {}),
+          aiMemory: mergedMemory,
+          tags: mergedTags,
+        },
+      });
+      console.log(
+        `[ai] Enriched contact ${current.phone} with CRM profile from ${existingTarget.phone} (conv=${conv.id})`
+      );
+      return true;
+    }
+  }
+
+  // No existing CRM contact yet — replace synthetic phone (tg:..., max:..., or non-+79...) with real phone
+  if (!isRealRuMobile(current.phone)) {
+    await prisma.contact.update({
+      where: { id: current.id },
+      data: { phone: mentionedPhone },
+    });
+    console.log(`[ai] Updated synthetic contact phone ${current.phone} -> ${mentionedPhone} (conv=${conv.id})`);
+    return true;
+  }
+
+  return false;
+}
+
 async function processBufferedIncomingMessage(
   workspaceId: string,
   conversationId: string,
@@ -879,6 +1015,13 @@ async function processBufferedIncomingMessage(
     });
     console.warn(`[ai] Paused AI due to opt-out/hostile message in conv=${conversation.id}`);
     return;
+  }
+
+  // 0. If guest with hidden TG/MAX phone shared their real phone number, link to CRM contact BEFORE AI replies
+  try {
+    await tryLinkContactByMentionedPhone(workspaceId, conversationId, combinedIncomingText);
+  } catch (err) {
+    console.error('[ai] tryLinkContactByMentionedPhone error:', err);
   }
 
   // 1. Update client memory & auto-tags in background once per glued batch
@@ -959,19 +1102,31 @@ async function processBufferedIncomingMessage(
   const replyText = parsed.clientReply;
 
   if (parsed.isEscalation) {
-    // Deduplicate: do not spam multiple pending escalations within 10 minutes
+    // Check for recent pending escalation:
+    // - If identical question within 90s -> skip duplicate
+    // - If guest changed conditions (new time/zone/PC) -> dismiss old pending escalation and create updated one
     const recentEsc = await prisma.aiEscalation.findFirst({
       where: {
         conversationId: freshConv.id,
         status: 'PENDING',
         createdAt: { gte: new Date(Date.now() - 10 * 60_000) },
       },
-      select: { id: true },
+      orderBy: { createdAt: 'desc' },
+      select: { id: true, questionForManager: true, createdAt: true },
     });
 
     if (recentEsc) {
-      await setAiTypingState(workspaceId, conversationId, false);
-      return;
+      const prevNorm = recentEsc.questionForManager.toLowerCase().replace(/\s+/g, ' ').trim();
+      const nextNorm = parsed.questionForManager.toLowerCase().replace(/\s+/g, ' ').trim();
+      const ageMs = Date.now() - recentEsc.createdAt.getTime();
+      if (prevNorm === nextNorm || ageMs < 20_000) {
+        await setAiTypingState(workspaceId, conversationId, false);
+        return;
+      }
+      await prisma.aiEscalation.update({
+        where: { id: recentEsc.id },
+        data: { status: 'DISMISSED' },
+      });
     }
 
     const escalation = await prisma.aiEscalation.create({
