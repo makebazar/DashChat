@@ -83,6 +83,34 @@ export function isHostileOrOptOutMessage(text?: string | null): boolean {
   return HOSTILE_OR_OPTOUT_PATTERNS.some((re) => re.test(body));
 }
 
+const FORBIDDEN_MEMORY_KEY_RE =
+  /^(?:цена|прайс|тариф\s+цена|стоимость|баланс|бонус(?:ы)?|сч[её]т|депозит)/i;
+
+export function isForbiddenMemoryFact(fact?: string | null): boolean {
+  const clean = (fact || '').trim();
+  if (!clean) return true;
+  const colonIdx = clean.indexOf(':');
+  const key = colonIdx > 0 ? clean.slice(0, colonIdx).trim() : clean;
+  return FORBIDDEN_MEMORY_KEY_RE.test(key);
+}
+
+const BOOKING_CONFIRM_CLAIM_RE =
+  /(?:бронь\s+(?:уже\s+)?(?:подтверждена|оформлена|поставлена|готова|закреплена|сделана|записана)|(?:уже\s+)?забронировал[аи]?\s+(?:за\s+тобой|для\s+тебя|тебе|вам|место|пк|ps|пс|комп)|(?:я\s+)?записал[аи]?\s+(?:бронь|тебя\s+на|вас\s+на|за\s+тобой)|место\s+(?:уже\s+)?(?:забронировано|закреплено|поставлено)|придержу\s+(?:за\s+тобой|для\s+тебя|тебе|вам|пк|место))/i;
+
+const BOOKING_OFFER_ONLY_RE =
+  /(?:могу\s+(?:забронировать|придержать|оформить)|хочешь[,\s]+(?:забронирую|придержу|оформлю)|забронировать\?|оформляем\?|подтвердить\?)/i;
+
+export function looksLikeBookingConfirmation(text?: string | null): boolean {
+  const body = (text || '').trim();
+  if (!body) return false;
+  if (!BOOKING_CONFIRM_CLAIM_RE.test(body)) return false;
+  // If the entire reply is only a question/offer without a confirmation statement, allow it
+  if (BOOKING_OFFER_ONLY_RE.test(body) && !/бронь\s+(?:подтверждена|оформлена)|записал[аи]?\s+бронь|забронировал[аи]?/i.test(body)) {
+    return false;
+  }
+  return true;
+}
+
 function formatClubDateTimeContext(rawTimezone?: string | null): string {
   const tz = (rawTimezone || 'Europe/Moscow').trim() || 'Europe/Moscow';
   const now = new Date();
@@ -258,6 +286,7 @@ export function buildSystemPrompt(
     parts.push(
       `\nПРАВИЛО УТОЧНЕНИЯ У АДМИНИСТРАТОРА В ЗАЛЕ (ОЧЕНЬ ВАЖНО):` +
         `\nЕсли клиент задаёт вопрос ПО КЛУБУ, требующий уточнения у живого администратора на смене (${settings.escalationTopics || 'свободные ПК, бронь на конкретное время, установка игры, забытые вещи'}) или нужного факта о клубе НЕТ в базе знаний — НЕ выдумывай ответ и НЕ подтверждай бронь вслепую!` +
+        `\nСТРОГИЙ ЗАПРЕТ НА БРОНЬ БЕЗ АДМИНА: НИКОГДА не пиши «бронь оформлена», «бронь подтверждена», «записал бронь», «забронировал за тобой» или «придержу место», пока администратор в зале явно не подтвердил эту бронь в ответе на твоё уточнение! Если гость просит забронировать место — ВСЕГДА начинай ответ с [ESCALATE: ...].` +
         `\nВместо этого начни свой ответ строго с тега:` +
         `\n[ESCALATE: <краткий конкретный вопрос администратору на смене с деталями гостя>]` +
         `\nА на следующей строке напиши вежливое сообщение гостю (например: «${settings.escalationClientPhrase || 'Секунду, уточню у админа в зале и сразу вернусь!'}»).` +
@@ -276,6 +305,10 @@ export function buildSystemPrompt(
   }
 
   if (contact) {
+    const isUnverifiedPhone =
+      Boolean(contact.tags?.includes('unverified-phone')) ||
+      /^(?:tg:|max:)/i.test((contact.phone || '').trim());
+
     const cleanFirstName = extractFirstName(contact.name);
     const nameLine = cleanFirstName
       ? `Имя гостя (обращайся по имени): ${cleanFirstName}`
@@ -284,11 +317,12 @@ export function buildSystemPrompt(
         : `Имя гостя неизвестно (обращайся нейтрально; при бронировании можешь вежливо уточнить имя).`;
 
     const hasClubCrm = Boolean(contact.notes && contact.notes.includes('[Клубная CRM]'));
+    const safeTags = (contact.tags || []).filter((t) => t !== 'unverified-phone');
     const info = [
       nameLine,
-      contact.phone ? `Телефон: ${contact.phone}` : null,
-      contact.tags && contact.tags.length > 0 ? `Теги: ${contact.tags.join(', ')}` : null,
-      contact.notes
+      contact.phone ? `Телефон: ${contact.phone}${isUnverifiedPhone ? ' (не подтверждён)' : ''}` : null,
+      safeTags.length > 0 ? `Теги: ${safeTags.join(', ')}` : null,
+      contact.notes && !isUnverifiedPhone
         ? hasClubCrm
           ? `Профиль гостя из CRM клуба: ${contact.notes}`
           : `Заметки администратора: ${contact.notes}`
@@ -297,14 +331,19 @@ export function buildSystemPrompt(
     if (info.length > 0) {
       parts.push(`\nДанные о текущем госте:\n${info.join('\n')}`);
     }
-    if (hasClubCrm) {
+    if (isUnverifiedPhone) {
       parts.push(
-        `\nКак использовать профиль гостя из CRM:\n- Опирайся на любимые зоны, ПК, привычное время и тариф — можешь ненавязчиво предложить его любимую зону/ПК при брони или подсказать, что у него есть бонусы на счёте (если речь зашла об оплате/скидке).\n- СТРОГО сверяй привязку ПК к зоне (например, PS - 1 / PS - 2 относятся ТОЛЬКО к PS Зоне, а PC - 36..40 к своей зоне из скобок [Зона]!). НИКОГДА не называй консоль PS внутри зоны Буткемп и наоборот.\n- Если любимый ПК в CRM расходится со старой памятью (aiMemory) — опирайся на CRM (если гость сам не назвал другой ПК в ТЕКУЩЕМ диалоге).\n- НИКОГДА не утверждай, что конкретный ПК «сейчас свободен» — ты не видишь расписание зала! Спроси, хочет ли гость, чтобы ты уточнил(а) наличие у админа на смене.\n- НИКОГДА не цитируй сухие цифры CRM (LTV, точное количество визитов/часов, траты в баре) и не говори «у нас в базе написано» — общайся естественно, как админ, который просто хорошо помнит постоянного гостя.`
+        `\nЗАЩИТА ПЕРСОНАЛЬНЫХ ДАННЫХ (СТРОГО):\n- Номер телефона этого гостя не подтверждён (скрыт в мессенджере или написан гостем вручную в чате).\n- НИКОГДА не называй гостю баланс, бонусы, историю визитов или персональные данные из CRM!\n- Если гость спрашивает свой баланс или бонусы — вежливо объясни, что без подтверждённого номера не можешь назвать баланс, и предложи написать с привязанного к клубному аккаунту номера или уточнить у админа на ресепшене.`
+      );
+    } else if (hasClubCrm) {
+      parts.push(
+        `\nКак использовать профиль гостя из CRM:\n- Опирайся на любимые зоны, ПК, привычное время и тариф — можешь ненавязчиво предложить его любимую зону/ПК при брони или подсказать, что у него есть бонусы на счёте (если речь зашла об оплате/скидке).\n- СТРОГО сверяй привязку ПК к зоне (например, PS - 1 / PS - 2 относятся ТОЛЬКО к PS Зоне, а PC - 36..40 к своей зоне из скобок [Зона]!). НИКОГДА не называй консоль PS внутри зоны Буткемп и наоборот.\n- Если любимый ПК в CRM расходится со старой памятью (aiMemory) — опирайся на CRM (если гость сам не назвал другой ПК в ТЕКУЩЕМ диалоге).\n- НИКОГДА не утверждай, что конкретный ПК «сейчас свободен» — ты не видишь расписание зала! Спроси, хочет ли гость, чтобы ты уточнил(а) наличие у админа на смене.\n- НИКОГДА не называй старый баланс из памяти — актуальный баланс можно уточнять только у админа на смене.\n- НИКОГДА не цитируй сухие цифры CRM (LTV, точное количество визитов/часов, траты в баре) и не говори «у нас в базе написано» — общайся естественно, как админ, который просто хорошо помнит постоянного гостя.`
       );
     }
-    if (contact.aiMemory && contact.aiMemory.length > 0) {
+    const safeMemory = (contact.aiMemory || []).filter((f) => !isForbiddenMemoryFact(f));
+    if (safeMemory.length > 0) {
       parts.push(
-        `\nСохранённая память о текущем госте (используй эти факты естественно; цены всегда бери из актуальной Базы знаний, а не из старой памяти):\n- ${contact.aiMemory.join('\n- ')}`
+        `\nСохранённая память о текущем госте (используй эти факты естественно; цены всегда бери из актуальной Базы знаний, а баланс НИКОГДА не бери из памяти):\n- ${safeMemory.join('\n- ')}`
       );
     }
   }
@@ -870,8 +909,9 @@ function isRealRuMobile(phone?: string | null): boolean {
 
 /**
  * If a guest writes from Telegram/MAX with a hidden/synthetic phone (e.g. tg:7546485828)
- * and mentions their real phone number in chat (e.g. "Аккаунт 9019001155" or "+7 996 305-88-14"),
- * automatically link/merge this conversation with the existing CRM Contact in the workspace.
+ * and mentions a phone number in chat (e.g. "Аккаунт 9019001155" or "+7 996 305-88-14"),
+ * record it safely as an unverified phone so the admin sees it in escalations,
+ * WITHOUT exposing another guest's private CRM balance/bonuses/history to an unverified chat.
  */
 async function tryLinkContactByMentionedPhone(
   workspaceId: string,
@@ -890,89 +930,49 @@ async function tryLinkContactByMentionedPhone(
   const current = conv.contact;
   if (current.phone === mentionedPhone) return false;
 
-  const currentHasCrm = Boolean(current.notes && current.notes.includes('[Клубная CRM]'));
-  // Do not hijack an already-identified real CRM guest if they happen to mention someone else's phone
-  if (currentHasCrm && isRealRuMobile(current.phone)) return false;
+  // Already has a verified real mobile phone — never overwrite it from free-form text
+  if (isRealRuMobile(current.phone) && !current.tags?.includes('unverified-phone')) {
+    return false;
+  }
 
+  const nextTags = Array.from(new Set([...(current.tags || []), 'unverified-phone'])).slice(0, 30);
   const existingTarget = await prisma.contact.findUnique({
     where: { workspaceId_phone: { workspaceId, phone: mentionedPhone } },
+    select: { id: true, phone: true },
   });
 
   if (existingTarget && existingTarget.id !== current.id) {
-    const mergedMemory = Array.from(
-      new Set([...(existingTarget.aiMemory || []), ...(current.aiMemory || [])])
-    ).slice(0, 20);
-    const mergedTags = Array.from(
-      new Set([...(existingTarget.tags || []), ...(current.tags || [])])
-    ).slice(0, 30);
-
+    // Do NOT hijack or expose existingTarget's private CRM profile to an unverified TG/MAX chat.
+    // Just save the self-reported phone into memory so the admin sees it on booking/escalation.
+    const filteredMem = (current.aiMemory || []).filter(
+      (f) => !/^телефон \(указан в чате\):/i.test(f) && !isForbiddenMemoryFact(f)
+    );
+    const nextMemory = [...filteredMem, `Телефон (указан в чате): ${mentionedPhone}`].slice(0, 10);
     await prisma.contact.update({
-      where: { id: existingTarget.id },
+      where: { id: current.id },
       data: {
-        ...(current.tgUserId && !existingTarget.tgUserId ? { tgUserId: current.tgUserId, hasTelegram: true } : {}),
-        ...(current.tgUsername && !existingTarget.tgUsername ? { tgUsername: current.tgUsername } : {}),
-        ...(current.maxUserId && !existingTarget.maxUserId ? { maxUserId: current.maxUserId, hasMax: true } : {}),
-        ...(current.waJid && !existingTarget.waJid ? { waJid: current.waJid, hasWhatsApp: true } : {}),
-        aiMemory: mergedMemory,
-        tags: mergedTags,
+        tags: nextTags,
+        aiMemory: nextMemory,
       },
     });
-
-    const conflictingConv = await prisma.conversation.findUnique({
-      where: {
-        workspaceId_contactId_channel_accountId: {
-          workspaceId,
-          contactId: existingTarget.id,
-          channel: conv.channel,
-          accountId: conv.accountId,
-        },
-      },
-      select: { id: true },
-    });
-
-    if (!conflictingConv) {
-      await prisma.conversation.update({
-        where: { id: conv.id },
-        data: { contactId: existingTarget.id },
-      });
-      const remainingRefs = await prisma.conversation.count({ where: { contactId: current.id } });
-      const remainingCampaigns = await prisma.campaignRecipient.count({ where: { contactId: current.id } });
-      if (remainingRefs === 0 && remainingCampaigns === 0) {
-        await prisma.contact.delete({ where: { id: current.id } }).catch(() => {});
-      }
-      console.log(
-        `[ai] Linked conv=${conv.id} from ${current.phone} to existing CRM contact ${existingTarget.phone} (${existingTarget.name || ''})`
-      );
-      emitToWorkspace(workspaceId, 'conversation:updated', { conversationId: conv.id });
-      return true;
-    } else {
-      // A conversation for existingTarget already exists on this channel/account:
-      // mirror CRM notes & name onto current contact so AI immediately knows the guest's CRM profile
-      await prisma.contact.update({
-        where: { id: current.id },
-        data: {
-          ...(existingTarget.notes && !currentHasCrm ? { notes: existingTarget.notes } : {}),
-          ...(existingTarget.name && (!current.name || current.name.startsWith('tg:') || current.name.startsWith('max:'))
-            ? { name: existingTarget.name }
-            : {}),
-          aiMemory: mergedMemory,
-          tags: mergedTags,
-        },
-      });
-      console.log(
-        `[ai] Enriched contact ${current.phone} with CRM profile from ${existingTarget.phone} (conv=${conv.id})`
-      );
-      return true;
-    }
+    console.log(
+      `[ai] Recorded unverified self-reported phone ${mentionedPhone} on ${current.phone} (conv=${conv.id})`
+    );
+    return true;
   }
 
-  // No existing CRM contact yet — replace synthetic phone (tg:..., max:..., or non-+79...) with real phone
+  // No existing CRM contact with that phone yet — replace synthetic phone (tg:.../max:...) and mark unverified-phone
   if (!isRealRuMobile(current.phone)) {
     await prisma.contact.update({
       where: { id: current.id },
-      data: { phone: mentionedPhone },
+      data: {
+        phone: mentionedPhone,
+        tags: nextTags,
+      },
     });
-    console.log(`[ai] Updated synthetic contact phone ${current.phone} -> ${mentionedPhone} (conv=${conv.id})`);
+    console.log(
+      `[ai] Updated synthetic contact phone ${current.phone} -> ${mentionedPhone} [unverified-phone] (conv=${conv.id})`
+    );
     return true;
   }
 
@@ -1017,7 +1017,7 @@ async function processBufferedIncomingMessage(
     return;
   }
 
-  // 0. If guest with hidden TG/MAX phone shared their real phone number, link to CRM contact BEFORE AI replies
+  // 0. If guest with hidden TG/MAX phone shared their phone number, save it safely (unverified)
   try {
     await tryLinkContactByMentionedPhone(workspaceId, conversationId, combinedIncomingText);
   } catch (err) {
@@ -1099,7 +1099,29 @@ async function processBufferedIncomingMessage(
   }
 
   const parsed = parseEscalation(rawReply, settings.escalationClientPhrase);
-  const replyText = parsed.clientReply;
+  let replyText = parsed.clientReply;
+
+  // Hard guardrail: NEVER allow AI to confirm/record a booking without explicit admin confirmation
+  if (!parsed.isEscalation && settings.escalationEnabled && looksLikeBookingConfirmation(replyText)) {
+    const recentAdminConfirm = await prisma.aiEscalation.findFirst({
+      where: {
+        conversationId: freshConv.id,
+        status: 'ANSWERED',
+        answeredAt: { gte: new Date(Date.now() - 10 * 60_000) },
+      },
+      select: { id: true },
+    });
+    if (!recentAdminConfirm) {
+      console.warn(
+        `[ai] Blocked unconfirmed booking claim in conv=${freshConv.id}; converting to escalation`
+      );
+      parsed.isEscalation = true;
+      parsed.questionForManager = `Гость просит оформить/подтвердить бронь — проверьте наличие и подтвердите: «${combinedIncomingText.slice(0, 220)}»`;
+      replyText =
+        settings.escalationClientPhrase?.trim() ||
+        'Секунду, уточню у админа в зале и сразу подтвержу бронь!';
+    }
+  }
 
   if (parsed.isEscalation) {
     // Check for recent pending escalation:
@@ -1296,12 +1318,12 @@ export async function extractClientMemory(workspaceId: string, conversationId: s
           `{"name": "Имя гостя или null", "facts": ["Зона: Буткемп ПРО", "ПК: 22", "Игра: CS2", "Бронь: Пятница 20:00"], "tags": ["тег1"]}\n` +
           `СТРОГИЕ ПРАВИЛА:\n` +
           `1. Каждый элемент в "facts" ОБЯЗАТЕЛЬНО пиши строго в формате "Короткий ключ: короткое значение" (например: "Зона: ...", "ПК: ...", "Игра: ...", "Бронь: ...", "Предпочтения: ...").\n` +
-          `2. НИКОГДА не сохраняй прайс, цены, тарифы или условия клуба (например «Цена: 125 ₽/ч» — это данные клуба, а не гостя! Удаляй такие старые поля из памяти).\n` +
+          `2. НИКОГДА не сохраняй прайс, цены, тарифы, БАЛАНС, БОНУСЫ или состояние счёта (например «Цена: 125 ₽/ч», «Баланс: 413773 ₽» — баланс постоянно меняется, его НЕЛЬЗЯ хранить в памяти! Удаляй такие старые поля).\n` +
           `3. НИКОГДА не сохраняй временные действия, вопросы или пересказ диалога вроде «Клиент уточняет...», «Клиент спрашивает...».\n` +
           `4. В "name" возвращай ТОЛЬКО настоящее личное имя (например «Андрей», «Дима»), если гость сам назвал его в диалоге; НЕ возвращай фамилию, никнейм или пустое значение.\n` +
           `5. Максимум 10 коротких полей. Заменяй старое значение по тому же ключу без дублей.\n` +
           `6. В "tags" выбирай ТОЛЬКО теги из списка доступных авто-тегов (0–3 самых точных текущих тега).\n` +
-          `7. НИКОГДА не сохраняй «Бронь: ...», если гость только спросил о ней, админ ещё проверяет или в брони отказали (занято / не выйдет). Сохраняй «Бронь: ...» ТОЛЬКО когда бронь явно подтверждена! Если ранее записанная бронь отменена или отклонена — обязательно удали её из "facts".`,
+          `7. НИКОГДА не сохраняй «Бронь: ...», если гость только спросил о ней, админ ещё проверяет или в брони отказали (занято / не выйдет). Сохраняй «Бронь: ...» ТОЛЬКО когда бронь явно подтверждена, и указывай точную дату (например «Бронь: 20.12 20:00»), а НЕ «Сегодня» или «Завтра»! Если ранее записанная бронь отменена или прошла — обязательно удали её из "facts".`,
       },
       { role: 'user', content: dialogText },
     ]
@@ -1316,18 +1338,18 @@ export async function extractClientMemory(workspaceId: string, conversationId: s
     tags?: unknown;
   };
 
-  let nextFacts = existingMemory;
+  let nextFacts = existingMemory.filter((f) => !isForbiddenMemoryFact(f));
   if (settings.memoryEnabled && Array.isArray(parsed.facts)) {
     const byKey = new Map<string, string>();
     for (const raw of parsed.facts) {
       if (typeof raw !== 'string') continue;
       const clean = raw.trim();
       if (!clean) continue;
+      // Never persist club pricing, balances, or bonuses into per-guest memory
+      if (isForbiddenMemoryFact(clean)) continue;
       const colonIdx = clean.indexOf(':');
       const dedupeKey =
         colonIdx > 0 ? clean.slice(0, colonIdx).trim().toLowerCase() : clean.toLowerCase();
-      // Never persist club pricing into per-guest memory
-      if (/^(цена|прайс|тариф\s+цена|стоимость)/i.test(dedupeKey)) continue;
       byKey.set(dedupeKey, clean);
     }
     nextFacts = Array.from(byKey.values()).slice(0, 10);
