@@ -531,6 +531,46 @@ async function fetchLiveDashAdminBookings(
   }
 }
 
+const BALANCE_INTENT_RE = /баланс|сч[её]т|бонус|сколько\s+(?:у\s+меня|осталось|денег|руб)/i;
+
+async function fetchDashAdminGuestCrm(
+  workspaceId: string,
+  guestPhone: string
+): Promise<{ note?: string; cleanName?: string } | null> {
+  const baseUrl = (process.env.DASHADMIN_API_URL || '').trim().replace(/\/+$/, '');
+  const secret = (process.env.DASHCHAT_INTEGRATION_SECRET || '').trim();
+  if (!baseUrl || !secret || !guestPhone) return null;
+
+  const workspace = await prisma.workspace.findUnique({
+    where: { id: workspaceId },
+    select: { externalRef: true },
+  });
+  const m = workspace?.externalRef?.match(/^dashadmin:club:(\d+)$/);
+  if (!m) return null;
+  const clubId = m[1];
+
+  const url = `${baseUrl}/api/clubs/${clubId}/messenger/guest-card?phone=${encodeURIComponent(guestPhone)}&skipLiveBookings=1`;
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { 'X-Master-Secret': secret },
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      found?: boolean;
+      note?: string;
+      cleanName?: string;
+    };
+    if (data?.found && data?.note) {
+      return { note: data.note, cleanName: data.cleanName };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function generateConversationReply(
   workspaceId: string,
   conversationId: string,
@@ -553,6 +593,46 @@ export async function generateConversationReply(
   });
   recentMessages.reverse();
 
+  const lastIncomingTexts = recentMessages
+    .filter((m) => m.direction === MessageDirection.INCOMING && m.body)
+    .slice(-2)
+    .map((m) => m.body || '')
+    .join(' ');
+
+  // On-demand DB-only CRM refresh from DashAdmin (no MCP call!) if verified guest has no CRM note yet
+  // or asks about balance/bonuses and local cached note is older than 5 minutes.
+  const contact = conversation.contact;
+  if (contact && contact.phone) {
+    const digits = contact.phone.replace(/\D/g, '');
+    const isVerifiedRu =
+      !(contact.tags || []).includes('unverified-phone') &&
+      ((digits.length === 11 && (digits.startsWith('79') || digits.startsWith('89'))) ||
+        (digits.length === 10 && digits.startsWith('9')));
+    const hasCrm = Boolean(contact.notes && contact.notes.includes('[Клубная CRM]'));
+    const isStale = Date.now() - new Date(contact.updatedAt).getTime() > 5 * 60_000;
+    const asksBalance = Boolean(lastIncomingTexts && BALANCE_INTENT_RE.test(lastIncomingTexts));
+
+    if (isVerifiedRu && (!hasCrm || (asksBalance && isStale))) {
+      const freshCrm = await fetchDashAdminGuestCrm(workspaceId, contact.phone);
+      if (freshCrm?.note) {
+        const shouldFixName =
+          Boolean(freshCrm.cleanName) &&
+          (!contact.name || contact.name.length < 2 || !/[а-яёА-ЯЁ]/.test(contact.name));
+        await prisma.contact
+          .update({
+            where: { id: contact.id },
+            data: {
+              notes: freshCrm.note,
+              ...(shouldFixName && freshCrm.cleanName ? { name: freshCrm.cleanName } : {}),
+            },
+          })
+          .catch(() => {});
+        contact.notes = freshCrm.note;
+        if (shouldFixName && freshCrm.cleanName) contact.name = freshCrm.cleanName;
+      }
+    }
+  }
+
   const pendingEscs = await prisma.aiEscalation.findMany({
     where: { conversationId: conversation.id, status: 'PENDING' },
     orderBy: { createdAt: 'desc' },
@@ -566,11 +646,6 @@ export async function generateConversationReply(
   });
 
   // On-demand live bookings lookup from DashAdmin -> LANGAME MCP when guest asks about bookings/seats
-  const lastIncomingTexts = recentMessages
-    .filter((m) => m.direction === MessageDirection.INCOMING && m.body)
-    .slice(-2)
-    .map((m) => m.body || '')
-    .join(' ');
   if (lastIncomingTexts && LIVE_BOOKING_INTENT_RE.test(lastIncomingTexts)) {
     const liveBookingsCtx = await fetchLiveDashAdminBookings(
       workspaceId,
