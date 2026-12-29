@@ -9,6 +9,7 @@ import { normalizePhone } from '../lib/phone';
 import { emitToWorkspace, sendWorkerCommand } from '../lib/worker-bridge';
 import { checkWorkspaceProxies, normalizeProxyUrl, probeProxy } from '../lib/resilience';
 import { getEffectiveWarmupLimit } from '../lib/campaign-queue';
+import { provisionVpsProxy } from '../lib/vps-proxy-provisioner';
 
 const execFileAsync = promisify(execFile);
 
@@ -387,6 +388,78 @@ export async function accountRoutes(app: FastifyInstance) {
   app.post('/api/proxies/check-all', { preHandler: requireAuth }, async (request) => {
     const { workspaceId } = request.auth!;
     return checkWorkspaceProxies(workspaceId);
+  });
+
+  app.post('/api/proxies/provision-vps', { preHandler: requireAuth }, async (request, reply) => {
+    const { workspaceId } = request.auth!;
+    const body =
+      (request.body as {
+        host?: string;
+        sshPort?: number;
+        username?: string;
+        password?: string;
+        allowedIp?: string;
+        includeHttp?: boolean;
+      }) || {};
+
+    try {
+      const result = await provisionVpsProxy({
+        host: body.host || '',
+        sshPort: body.sshPort,
+        username: body.username || 'root',
+        password: body.password || '',
+        allowedIp: body.allowedIp,
+        includeHttp: Boolean(body.includeHttp),
+      });
+
+      const urlsToAdd = [result.socks5Url, ...(result.httpUrl ? [result.httpUrl] : [])];
+      const savedProxies = [];
+
+      for (const rawUrl of urlsToAdd) {
+        const normalized = normalizeProxyUrl(rawUrl);
+        if (!normalized) continue;
+        const probe = await probeProxy(normalized);
+        const saved = await prisma.proxyServer.upsert({
+          where: { workspaceId_url: { workspaceId, url: normalized } },
+          create: {
+            workspaceId,
+            url: normalized,
+            label: `VPS ${String(body.host || '').trim()}`,
+            isAlive: probe.ok,
+            latencyMs: probe.ok ? probe.latencyMs : null,
+            country: probe.country || null,
+            failCount: probe.ok ? 0 : 1,
+            lastCheckedAt: new Date(),
+            lastError: probe.ok ? null : probe.error || 'Не отвечает',
+          },
+          update: {
+            isAlive: probe.ok,
+            latencyMs: probe.ok ? probe.latencyMs : null,
+            country: probe.country || undefined,
+            failCount: probe.ok ? 0 : { increment: 1 },
+            lastCheckedAt: new Date(),
+            lastError: probe.ok ? null : probe.error || 'Не отвечает',
+          },
+        });
+        savedProxies.push(saved);
+      }
+
+      return reply.status(201).send({
+        ok: true,
+        socks5Url: result.socks5Url,
+        httpUrl: result.httpUrl,
+        socks5Port: result.socks5Port,
+        httpPort: result.httpPort,
+        osInfo: result.osInfo,
+        bbrEnabled: result.bbrEnabled,
+        proxies: savedProxies,
+      });
+    } catch (err: any) {
+      const status = typeof err?.status === 'number' ? err.status : 500;
+      return reply.status(status).send({
+        error: err?.message || 'Не удалось развернуть прокси на VPS',
+      });
+    }
   });
 
   app.delete('/api/proxies/:id', { preHandler: requireAuth }, async (request, reply) => {

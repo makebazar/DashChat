@@ -15,6 +15,10 @@ import {
   Loader2,
   Upload,
   RefreshCw,
+  Server,
+  Copy,
+  Check,
+  X,
 } from 'lucide-react';
 import { AppShell } from '@/components/AppShell';
 import { apiFetch, getSocket } from '@/lib/api';
@@ -29,6 +33,13 @@ interface ProxyServer {
   failCount: number;
   lastCheckedAt: string | null;
   lastError: string | null;
+}
+
+interface VpsProvisionResult {
+  socks5Url: string;
+  httpUrl: string | null;
+  osInfo: string;
+  bbrEnabled: boolean;
 }
 
 interface ChannelAccount {
@@ -67,6 +78,17 @@ export default function AccountsPage() {
   const [newProxyUrls, setNewProxyUrls] = useState('');
   const [addingProxies, setAddingProxies] = useState(false);
   const [checkingProxies, setCheckingProxies] = useState(false);
+  const [showVpsProvision, setShowVpsProvision] = useState(false);
+  const [vpsHost, setVpsHost] = useState('');
+  const [vpsPort, setVpsPort] = useState('22');
+  const [vpsUser, setVpsUser] = useState('root');
+  const [vpsPassword, setVpsPassword] = useState('');
+  const [vpsAllowedIp, setVpsAllowedIp] = useState('');
+  const [vpsIncludeHttp, setVpsIncludeHttp] = useState(false);
+  const [provisioningVps, setProvisioningVps] = useState(false);
+  const [vpsError, setVpsError] = useState<string | null>(null);
+  const [vpsResult, setVpsResult] = useState<VpsProvisionResult | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [channel, setChannel] = useState<'WHATSAPP' | 'TELEGRAM' | 'MAX'>('WHATSAPP');
   const [label, setLabel] = useState('');
@@ -393,6 +415,53 @@ export default function AccountsPage() {
     setProxies((prev) => prev.filter((p) => p.id !== id));
   };
 
+  const handleCopyText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(null), 1500);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleProvisionVps = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!vpsHost.trim() || !vpsUser.trim() || !vpsPassword || provisioningVps) return;
+    setProvisioningVps(true);
+    setVpsError(null);
+    setVpsResult(null);
+    try {
+      const data = await apiFetch<VpsProvisionResult & { proxies?: ProxyServer[] }>(
+        '/api/proxies/provision-vps',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            host: vpsHost.trim(),
+            sshPort: Number(vpsPort) || 22,
+            username: vpsUser.trim(),
+            password: vpsPassword,
+            allowedIp: vpsAllowedIp.trim() || undefined,
+            includeHttp: vpsIncludeHttp,
+          }),
+        }
+      );
+      setVpsResult({
+        socks5Url: data.socks5Url,
+        httpUrl: data.httpUrl || null,
+        osInfo: data.osInfo || 'Ubuntu',
+        bbrEnabled: Boolean(data.bbrEnabled),
+      });
+      setVpsPassword('');
+      const refreshed = await apiFetch<ProxyServer[]>('/api/proxies');
+      setProxies(refreshed);
+    } catch (err) {
+      setVpsError(err instanceof Error ? err.message : 'Не удалось развернуть прокси на VPS');
+    } finally {
+      setProvisioningVps(false);
+    }
+  };
+
   const renderProxyTestBadge = (res: ProxyTestResult | null) => {
     if (!res) return null;
     if (res.ok) {
@@ -461,16 +530,226 @@ export default function AccountsPage() {
                   аккаунт на живой резервный прокси, поднимет сессию без QR и доотправит все ожидающие ответы AI.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={handleCheckAllProxies}
-                disabled={checkingProxies || proxies.length === 0}
-                className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${checkingProxies ? 'animate-spin' : ''}`} />
-                {checkingProxies ? 'Проверка...' : 'Проверить все'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowVpsProvision((v) => !v);
+                    setVpsError(null);
+                  }}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                    showVpsProvision
+                      ? 'border border-indigo-500/50 bg-indigo-500/20 text-indigo-200'
+                      : 'bg-indigo-600 text-white hover:bg-indigo-500'
+                  }`}
+                >
+                  <Server className="h-3.5 w-3.5" />
+                  {showVpsProvision ? 'Скрыть настройку VPS' : 'Создать прокси на VPS'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCheckAllProxies}
+                  disabled={checkingProxies || proxies.length === 0}
+                  className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${checkingProxies ? 'animate-spin' : ''}`} />
+                  {checkingProxies ? 'Проверка...' : 'Проверить все'}
+                </button>
+              </div>
             </div>
+
+            {showVpsProvision && (
+              <form
+                onSubmit={handleProvisionVps}
+                className="rounded-xl border border-indigo-500/30 bg-indigo-950/25 p-4 space-y-3"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-200">
+                      <Server className="h-3.5 w-3.5 text-indigo-400" />
+                      Автоматическое создание прокси на своём VPS (Ubuntu 22 / 24 / 25)
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-400 leading-relaxed">
+                      Ставит <b className="text-slate-200">gost v3</b> (SOCKS5 + UDP), генерирует случайный высокий порт
+                      (25000–58999) и сложный пароль, включает <b className="text-slate-200">TCP BBR</b> (устойчивость к ТСПУ/DPI в РФ),
+                      удалённый DNS (1.1.1.1 / 8.8.8.8), приоритет IPv4 и сразу добавляет прокси в пул. Пароль от VPS{' '}
+                      <b className="text-slate-200">не сохраняется</b>.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowVpsProvision(false)}
+                    className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">IP-адрес VPS *</label>
+                    <input
+                      required
+                      value={vpsHost}
+                      onChange={(e) => setVpsHost(e.target.value)}
+                      placeholder="45.12.34.56"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-white outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">SSH порт</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={65535}
+                      value={vpsPort}
+                      onChange={(e) => setVpsPort(e.target.value)}
+                      placeholder="22"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-white outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">Логин *</label>
+                    <input
+                      required
+                      value={vpsUser}
+                      onChange={(e) => setVpsUser(e.target.value)}
+                      placeholder="root"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-white outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">Пароль SSH *</label>
+                    <input
+                      required
+                      type="password"
+                      value={vpsPassword}
+                      onChange={(e) => setVpsPassword(e.target.value)}
+                      placeholder="••••••••••••"
+                      autoComplete="new-password"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid gap-2.5 sm:grid-cols-2 items-end">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      Ограничить доступ только с IP (опционально, макс. защита от DPI-проб)
+                    </label>
+                    <input
+                      value={vpsAllowedIp}
+                      onChange={(e) => setVpsAllowedIp(e.target.value)}
+                      placeholder="Напр. IP сервера DashChat (194.87.161.199) или пусто"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-white outline-none focus:border-indigo-500"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex cursor-pointer select-none items-center gap-2 text-xs text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={vpsIncludeHttp}
+                        onChange={(e) => setVpsIncludeHttp(e.target.checked)}
+                        className="rounded border-slate-600 bg-slate-900 text-indigo-500"
+                      />
+                      Также поднять HTTP CONNECT
+                    </label>
+
+                    <button
+                      type="submit"
+                      disabled={provisioningVps || !vpsHost.trim() || !vpsUser.trim() || !vpsPassword}
+                      className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      {provisioningVps ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Настраиваем VPS (15–30 сек)...
+                        </>
+                      ) : (
+                        <>
+                          <Server className="h-3.5 w-3.5" />
+                          Развернуть прокси
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {vpsError && (
+                  <div className="flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                    <XCircle className="h-4 w-4 shrink-0" />
+                    <span>{vpsError}</span>
+                  </div>
+                )}
+
+                {vpsResult && (
+                  <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 space-y-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2 text-emerald-300 font-medium">
+                      <CheckCircle2 className="h-4 w-4 shrink-0" />
+                      <span>Прокси успешно развёрнут и добавлен в пул!</span>
+                      <span className="rounded bg-slate-900 px-2 py-0.5 text-[10px] text-slate-300">
+                        {vpsResult.osInfo}
+                      </span>
+                      <span
+                        className={`rounded px-2 py-0.5 text-[10px] ${
+                          vpsResult.bbrEnabled
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : 'bg-amber-500/20 text-amber-300'
+                        }`}
+                      >
+                        {vpsResult.bbrEnabled ? 'TCP BBR активен' : 'BBR не поддерживается ядром'}
+                      </span>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-950/80 px-2.5 py-1.5">
+                        <span className="truncate font-mono text-[11px] text-slate-200">
+                          {vpsResult.socks5Url}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyText('vps-socks5', vpsResult.socks5Url)}
+                          className="flex shrink-0 items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-200 hover:bg-slate-800"
+                        >
+                          {copiedKey === 'vps-socks5' ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-400" /> Скопировано
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" /> Копировать
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      {vpsResult.httpUrl && (
+                        <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-950/80 px-2.5 py-1.5">
+                          <span className="truncate font-mono text-[11px] text-slate-200">
+                            {vpsResult.httpUrl}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyText('vps-http', vpsResult.httpUrl!)}
+                            className="flex shrink-0 items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-200 hover:bg-slate-800"
+                          >
+                            {copiedKey === 'vps-http' ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-400" /> Скопировано
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" /> Копировать
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </form>
+            )}
 
             <form onSubmit={handleAddProxies} className="flex flex-col gap-2 md:flex-row">
               <textarea
@@ -492,7 +771,7 @@ export default function AccountsPage() {
 
             {proxies.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-800 p-4 text-center text-xs text-slate-500">
-                Пул пуст. Добавьте сюда 2–3 резервных SOCKS5/HTTP прокси для автоматической подстраховки аккаунтов.
+                Пул пуст. Нажмите «Создать прокси на VPS» выше или добавьте готовые SOCKS5/HTTP прокси вручную.
               </div>
             ) : (
               <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-950/70 divide-y divide-slate-800/80">
@@ -519,13 +798,27 @@ export default function AccountsPage() {
                         </span>
                       )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteProxy(p.id)}
-                      className="shrink-0 rounded-lg p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleCopyText(p.id, p.url)}
+                        title="Скопировать прокси"
+                        className="rounded-lg p-1 text-slate-500 hover:bg-slate-800 hover:text-slate-200"
+                      >
+                        {copiedKey === p.id ? (
+                          <Check className="h-3.5 w-3.5 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteProxy(p.id)}
+                        className="rounded-lg p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
